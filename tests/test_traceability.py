@@ -125,24 +125,57 @@ class TraceabilityTest(unittest.TestCase):
             result = evaluate(spectrum)
             records.save(identity, Outcome("OK", 1, capture, result), archive=True)
             self.assertEqual(self.repo.rows()[0]["serial"], "A-SN1")
-            before = self.repo.pending_mes(10)
+            before = service.mapping.pending_uploads(10)
             self.assertEqual(len(before), 1)
             self.assertEqual(service.sync()[0], 0)
-            self.assertEqual(self.repo.pending_mes_count(), 1)
+            self.assertEqual(service.mapping.pending_upload_count(), 1)
+            self.repo.finish_batch(batch.id, datetime.now().isoformat())
+            with self.repo.connect() as db:
+                db.execute("UPDATE runs SET time='2000-01-01T00:00:00'")
             self.repo.purge_captures(0)
-            self.assertTrue(self.repo.spectrum_path(before[0]["run_id"]).is_file())
+            self.assertTrue(Path(before[0]["payload"]["measurements"]["raw_spectrum_path"]).is_file())
             service, _ = self.services(url)  # Reopen against the same durable outbox.
             state["down"] = False
             self.assertEqual(service.sync(), (1, ""))
-            self.assertEqual(self.repo.pending_mes_count(), 0)
+            self.assertEqual(service.mapping.pending_upload_count(), 0)
             heartbeat = next(row for row in reversed(traffic) if row[0] == "/api/stations/heartbeat")
             self.assertEqual(heartbeat[2]["station_code"], "SPECTRUM_01")
             uploaded = [row for row in traffic if row[0] == "/api/test-records"]
             self.assertEqual(len(uploaded), 2)
             self.assertTrue(all(row[1] == "Bearer mes-fixture" for row in uploaded))
-            self.assertEqual({row[2]["entity_id"] for row in uploaded}, {before[0]["record_id"]})
+            self.assertEqual({row[2]["entity_id"] for row in uploaded}, {before[0]["entity_id"]})
             self.assertEqual(uploaded[-1][2]["payload"]["product_sn"], "A-SN1")
             self.assertIn("raw-spectrum", traffic[-1][0])
+
+    def test_legacy_and_new_host_share_pending_uploads_both_directions(self):
+        import importlib.util
+        source = Path(__file__).resolve().parents[2] / "piezo_ceramic_spectrum/traceability_store.py"
+        if not source.is_file():
+            self.skipTest("旧项目源码只在开发环境用于兼容性验证")
+        spec = importlib.util.spec_from_file_location("legacy_spectrum", source)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with fake_mes() as (url, state, traffic):
+            service, records = self.services(url)
+            legacy = module.TraceabilityStore(service.mapping.database_path)
+            legacy.save_mapping_batch(mapping("A", "2026-12-02T12:00:00+08:00"))
+            old = legacy.save_spectrum_result(
+                "25", 1, "SPECTRUM_01", {"spectrum_passed": True, "spectrum_result_code": "0"})
+            state["down"] = False
+            self.assertEqual(service.sync(), (1, ""))
+            self.assertEqual(legacy.pending_uploads(), [])
+            self.assertEqual(traffic[-1][2]["entity_id"], old["record_id"])
+            batch = self.repo.begin_batch(25, "C68", "Tester")
+            self.repo.begin_position(batch.id, 2)
+            records.save(RunIdentity(tray="25", position=2, batch_id=batch.id),
+                         Outcome("NG", 1), archive=False)
+            queued = legacy.pending_uploads()
+            self.assertEqual(len(queued), 1)
+            self.assertEqual(queued[0]["payload"]["product_sn"], "A-SN2")
+            legacy.mark_upload_succeeded(queued[0]["outbox_id"])
+            self.assertEqual(service.sync(), (0, ""))
+            with self.repo.connect() as db:
+                self.assertEqual(db.execute("SELECT status FROM mes_outbox").fetchone(), ("uploaded",))
 
     def test_active_batch_keeps_mapping_and_later_batch_cannot_reuse_it(self):
         service, records = self.services()

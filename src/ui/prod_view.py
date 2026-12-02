@@ -65,7 +65,7 @@ class ProductionView(QWidget):
         layout.addLayout(toolbar)
         self.log = table(("时间", "型号", "托盘", "点位", "产品 SN", "RMS", "峰峰值",
                           "1X", "Sev", "次数", "结果", "判定依据"))
-        self.log.setMinimumHeight(85)
+        self.log.setMinimumHeight(148)
         layout.addWidget(self.log, 1)
         self.paint_verdict("WAIT")
 

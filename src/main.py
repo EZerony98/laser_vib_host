@@ -31,7 +31,7 @@ def main():
     from PyQt6.QtCore import QLockFile
     from PyQt6.QtWidgets import QApplication, QMessageBox
     from src.ui.main_window import MainWindow
-    from src.storage.traceability import load_traceability
+    from src.storage.traceability import legacy_profile_path, load_traceability
 
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
@@ -50,9 +50,9 @@ def main():
         logging.basicConfig(level=logging.INFO, handlers=[handler],
                             format="%(asctime)s %(levelname)s %(message)s")
         trace_settings = dict(config.get("traceability", {}))
-        if args.legacy_config:
-            trace_settings["legacy_config"] = str(args.legacy_config.resolve())
-        trace = load_traceability(root, trace_settings)
+        explicit = args.legacy_config.resolve() if args.legacy_config else None
+        trace = load_traceability(root, trace_settings, profile_path=legacy_profile_path(root, config),
+                                  explicit_path=explicit)
         window = MainWindow(root, config, traceability_config=trace)
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         logging.getLogger(__name__).exception("启动失败")

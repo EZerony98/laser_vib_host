@@ -20,7 +20,7 @@ from src.storage.csv_exporter import write_records, write_snapshot
 from src.storage.excel_exporter import export_history
 from src.storage.sqlite_repo import Repository, RunIdentity
 from src.storage.station_records import StationRecords
-from src.storage.traceability import Traceability
+from src.storage.traceability import Traceability, legacy_profile_path, load_traceability
 from src.workers.live_station import LiveStation
 from .eng_view import EngineeringView
 from .prod_view import ProductionView, frame, label
@@ -51,6 +51,7 @@ class MainWindow(QMainWindow):
         self.manual_tray_edited = False
         self.live_state = None
         self.view_batch = None
+        self.mapping_message = "跑合映射 · 待配置"
         self.view_mark = self.repo.last_id()
         self.recent, self.history = [], []
         self.product_path = self.root / "config/products.json"
@@ -91,6 +92,7 @@ class MainWindow(QMainWindow):
         self.operator_input.editingFinished.connect(self.save_preferences)
         self.tray_input = self.field(fields, "托盘编号", "PLC / 手动输入", 40)
         self.tray_input.textEdited.connect(self.mark_manual_tray)
+        self.tray_input.editingFinished.connect(self.refresh_mapping_status)
         self.live_position = label("电机编号 —")
         fields.addWidget(self.live_position)
         self.serial_input = self.field(fields, "产品 SN", "手动采集时可输入", 80)
@@ -113,9 +115,11 @@ class MainWindow(QMainWindow):
         toolbars.addLayout(acquisition)
 
         files = QHBoxLayout()
-        self.archive_spectrum = QCheckBox("自动保存原始数据")
+        self.archive_spectrum = QCheckBox("自动保存原始时域 / FFT")
         self.archive_spectrum.setChecked(bool(preferences.get("archive", storage["auto_archive_raw"])))
-        self.archive_spectrum.setToolTip("保存完整时域及频谱 NPZ 和 V3.4 双网格 CSV")
+        self.archive_spectrum.setToolTip(
+            f"每条完整采集保存 100 kSPS 时域电压和频谱 NPZ，并另存 FFT CSV。\n"
+            f"保存目录 {self.repo.path.parent / 'raw'}")
         self.archive_spectrum.toggled.connect(self.save_preferences)
         files.addWidget(self.archive_spectrum)
         files.addStretch()
@@ -126,15 +130,17 @@ class MainWindow(QMainWindow):
         toolbars.addLayout(files)
         outer.addWidget(controls)
 
-        split = QSplitter(Qt.Orientation.Vertical)
+        split = self.splitter = QSplitter(Qt.Orientation.Vertical)
         self.eng = EngineeringView(calibration, baseline, daq)
         self.eng.tabs.setTabVisible(self.eng.tabs.count() - 1, False)
         self.eng.tabs.hide()
         split.addWidget(self.eng)
         self.prod = ProductionView()
         split.addWidget(self.prod)
-        split.setStretchFactor(0, 6)
-        split.setStretchFactor(1, 4)
+        split.setChildrenCollapsible(False)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setSizes([210, 355])
         outer.addWidget(split, 1)
 
         activity = QHBoxLayout()
@@ -142,7 +148,10 @@ class MainWindow(QMainWindow):
         activity.addWidget(self.health)
         self.mes_status = label("MES · 待连接" if self.traceability else "MES · 未启用", "small")
         activity.addWidget(self.mes_status)
+        self.mapping_status = label(self.mapping_message, "small")
+        activity.addWidget(self.mapping_status)
         activity.addStretch()
+        self.mapping_setup_button = self.action(activity, "映射设置", self.choose_legacy_config)
         self.process_log = QPlainTextEdit(readOnly=True)
         self.process_log.setMaximumBlockCount(200)
         self.process_log.setMaximumHeight(125)
@@ -174,7 +183,51 @@ class MainWindow(QMainWindow):
         if message.startswith("MES"):
             self.mes_status.setText(message.split(" · ", 2)[0])
             self.mes_status.setToolTip(message)
+        elif message.startswith("跑合映射"):
+            self.mapping_message = message
+            self.refresh_mapping_status()
         self.append_log(message)
+
+    def refresh_mapping_status(self):
+        if self.traceability is None:
+            return
+        message = self.mapping_message
+        tray = self.tray_input.text().strip()
+        try:
+            cycle = self.repo.mapping_cycle(self.view_batch) if self.view_batch is not None else None
+            count = self.traceability.mapping.mapped_count(tray, cycle) if tray else 0
+        except sqlite3.Error as exc:
+            self.mapping_status.setToolTip(f"映射库暂时无法读取 · {exc}")
+            return
+        if self.traceability.listener is not None and tray:
+            limit = self.config["plc_fins"]["positions_per_tray"]
+            self.mapping_status.setText(f"跑合映射 TCP {self.traceability.listener.port} · 托盘 {tray} · SN {count}/{limit}")
+        else:
+            self.mapping_status.setText(" · ".join(message.split(" · ", 2)[:2]))
+        self.mapping_status.setToolTip(message)
+
+    def choose_legacy_config(self):
+        if self.traceability is None or self.manual_active or self.automatic_active:
+            return
+        current = self.traceability.config.get("legacy_config_source")
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "选择旧频谱程序的原始 config.json", str(current or self.root.parent), "JSON (*.json)")
+        if not selected:
+            return
+        try:
+            settings = load_traceability(self.root, self.config.get("traceability", {}),
+                                         explicit_path=Path(selected))
+            if not settings["mapping_api"].get("enabled") or not str(settings["mapping_api"].get("token") or "").strip():
+                raise ValueError("所选配置未启用跑合映射接收，或缺少接收令牌")
+            old_path = Path(settings["database_path"])
+            if not old_path.is_file():
+                raise ValueError(f"没有找到旧程序的绑定数据库：{old_path}。请选择原安装目录的 config.json。")
+            self.write_json(legacy_profile_path(self.root, self.config), {"legacy_config": str(Path(selected).resolve())})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+            QMessageBox.warning(self, "映射配置无效", str(exc))
+            return
+        self.append_log("已记住旧频谱配置，重启后使用同一个托盘绑定库和 MES 待传队列")
+        QMessageBox.information(self, "映射配置已保存", "重启频谱程序后启用。跑合工位会自动重试原有待同步绑定。")
 
     @staticmethod
     def action(layout, title, callback):
@@ -318,6 +371,7 @@ class MainWindow(QMainWindow):
                        self.serial_input, self.archive_spectrum, self.settings_button, self.prod.log, self.eng.records):
             widget.setEnabled(idle)
         self.eng.save_calibration_button.setEnabled(idle)
+        self.mapping_setup_button.setEnabled(idle and self.traceability is not None)
         self.save_records_button.setEnabled(idle and bool(self.recent))
         self.clear_records_button.setEnabled(idle and bool(self.recent or self.tray_input.text().strip()))
         self.snapshot_button.setEnabled(idle and self.eng.last is not None)
@@ -416,6 +470,8 @@ class MainWindow(QMainWindow):
             self.view_batch = state.batch_id
             self.view_mark = self.repo.last_id()
             self.refresh()
+        if previous is None or (previous.plc and previous.plc.tray) != (plc and plc.tray) or previous.batch_id != state.batch_id:
+            self.refresh_mapping_status()
         if state.armed or self.view_batch is not None:
             limit = self.config["plc_fins"]["positions_per_tray"]
             self.prod.progress.setText(f"频谱完成 {state.tested}   跑合跳过 {state.skipped}   托盘共 {limit}")

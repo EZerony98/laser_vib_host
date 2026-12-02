@@ -8,19 +8,21 @@ from threading import Thread
 
 
 class TrayMappingApiServer:
-    def __init__(self, store, host="0.0.0.0", port=8765, token=""):
+    def __init__(self, store, host="0.0.0.0", port=8765, token="", *, on_saved=None):
         self.store = store
         self.host = str(host)
         self.port = int(port)
         self.token = str(token)
         self.server = None
         self.thread = None
+        self.on_saved = on_saved
 
     def start(self):
         if self.server is not None:
             return
         store = self.store
         expected_token = self.token
+        on_saved = self.on_saved
 
         class Handler(BaseHTTPRequestHandler):
             def _write_json(self, status, payload):
@@ -65,6 +67,8 @@ class TrayMappingApiServer:
                         "tray_id": batch["tray_id"],
                     },
                 )
+                if on_saved is not None:
+                    on_saved(batch["tray_id"])
 
             def log_message(self, format_text, *args):
                 return

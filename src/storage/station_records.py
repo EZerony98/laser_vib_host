@@ -35,7 +35,7 @@ class StationRecords:
         try:
             if self.traceability is not None:
                 try:
-                    product = self.traceability.mapping.resolve_product(tray, position, cycle)
+                    product = self.traceability.resolve_product(tray, position, cycle)
                 except ProductMappingNotFoundError:
                     pass
             if product is None and self.mapping is not None:
@@ -82,19 +82,26 @@ class StationRecords:
             metrics.update(RMS=float(np.sqrt(np.mean(signal**2))), Vpp=float(np.ptp(signal)))
             metrics["时域单位"] = unit
         mes_payload = None
-        if self.traceability is not None and mode == "production" and outcome.output in ("OK", "NG"):
+        if self.traceability is not None and outcome.output in ("OK", "NG"):
             if product is not None and product["product_sn"] == serial:
-                if self.traceability.client.enabled:
-                    mes_payload = result_payload(identity, product, outcome, metrics, self.traceability.station_code)
-            else:
+                mes_payload = result_payload(identity, product, outcome, metrics, self.traceability.station_code)
+            elif mode == "production":
                 detail = " · ".join(filter(None, (detail, "缺少已核对的托盘 SN 绑定，结果仅本地保存")))
                 LOGGER.warning("MES未入队：托盘 %s 点位 %s 未匹配有效产品绑定", identity.tray, identity.position)
-        self.repo.save(source, outcome.output, outcome.attempts, detail, metrics,
-                       capture if archive else None,
-                       archive_spectrum=capture.spectrum if archive and capture is not None else None,
-                       mode=mode, identity=identity,
-                       mapping_cycle=product["tray_cycle_id"] if product else None,
-                       mes_payload=mes_payload)
+        run_id = self.repo.save(
+            source, outcome.output, outcome.attempts, detail, metrics, capture if archive else None,
+            archive_spectrum=capture.spectrum if archive and capture is not None else None,
+            mode=mode, identity=identity, mapping_cycle=product["tray_cycle_id"] if product else None,
+            mes_payload=mes_payload,
+        )
+        if mes_payload is not None:
+            try:
+                error = self.traceability.share(run_id=run_id)
+            except (OSError, sqlite3.Error) as exc:
+                error = str(exc)
+            if error:
+                detail = " · ".join(filter(None, (detail, "共享追溯待重试")))
+                self.traceability.report(f"MES 共享追溯待重试 · {error}")
         return source, detail
 
     def finish(self, batch, skipped):

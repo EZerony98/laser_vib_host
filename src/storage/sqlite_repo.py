@@ -81,18 +81,25 @@ class Repository:
                     run_id INTEGER PRIMARY KEY REFERENCES runs(id),
                     record_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL,
                     status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
-                    last_error TEXT, uploaded_at TEXT
+                    last_error TEXT, uploaded_at TEXT, shared_at TEXT
                 );
             """)
 
+            outbox_columns = {column[1] for column in db.execute("PRAGMA table_info(mes_outbox)")}
+            if "shared_at" not in outbox_columns:
+                db.execute("ALTER TABLE mes_outbox ADD COLUMN shared_at TEXT")
+
     def connect(self):
-        return sqlite3.connect(self.path, timeout=0.5)
+        return sqlite3.connect(self.path, timeout=0.5, uri=True)
 
     def raw_path(self, run_id):
         return self.path.parent / "raw" / f"run_{run_id}.npz"
 
     def spectrum_path(self, run_id):
         return self.path.parent / "raw" / f"spectrum_run_{run_id}.csv"
+
+    def waveform_path(self, run_id):
+        return self.path.parent / "raw" / f"waveform_run_{run_id}.csv"
 
     def last_id(self):
         with closing(self.connect()) as db:
@@ -138,27 +145,44 @@ class Repository:
         with closing(self.connect()) as db:
             return db.execute("SELECT 1 FROM tray_batches WHERE mapping_cycle=?", (cycle,)).fetchone() is not None
 
-    def pending_mes(self, limit):
+    def pending_mes(self, limit, *, run_id=None):
         with closing(self.connect()) as db:
             db.row_factory = sqlite3.Row
             return [dict(row) for row in db.execute("""
-                SELECT o.run_id, o.record_id, o.payload, r.raw_saved, r.spectrum_saved, r.source
+                SELECT o.run_id, o.record_id, o.payload, o.status, r.raw_saved, r.spectrum_saved, r.source
                 FROM mes_outbox o JOIN runs r ON r.id=o.run_id
-                WHERE o.status='pending' ORDER BY o.attempts, o.run_id LIMIT ?
-            """, (limit,))]
+                WHERE o.shared_at IS NULL AND (? IS NULL OR o.run_id=?)
+                ORDER BY o.attempts, o.run_id LIMIT ?
+            """, (run_id, run_id, limit))]
 
     def pending_mes_count(self):
         with closing(self.connect()) as db:
             return db.execute("SELECT count(*) FROM mes_outbox WHERE status='pending'").fetchone()[0]
 
-    def finish_mes(self, run_id, error=None):
+    def mark_mes_shared(self, run_id, status):
         with closing(self.connect()) as db, db:
-            if error is None:
-                db.execute("""UPDATE mes_outbox SET status='uploaded', uploaded_at=?, last_error=NULL
-                           WHERE run_id=?""", (datetime.now().isoformat(timespec="seconds"), run_id))
+            db.execute("""UPDATE mes_outbox SET status=?,shared_at=?,last_error=NULL WHERE run_id=?""",
+                       ("uploaded" if status == "uploaded" else "shared",
+                        datetime.now().isoformat(timespec="seconds"), run_id))
+
+    def mark_share_failed(self, run_id, error):
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE mes_outbox SET attempts=attempts+1,last_error=? WHERE run_id=?",
+                       (error, run_id))
+
+    def reconcile_shared_uploads(self, shared_path):
+        with closing(self.connect()) as db, db:
+            if Path(shared_path).resolve() == self.path.resolve():
+                outbox = "upload_outbox"
             else:
-                db.execute("UPDATE mes_outbox SET attempts=attempts+1,last_error=? WHERE run_id=?",
-                           (error, run_id))
+                db.execute("ATTACH DATABASE ? AS legacy", (Path(shared_path).resolve().as_uri() + "?mode=ro",))
+                outbox = "legacy.upload_outbox"
+            db.execute(f"""UPDATE mes_outbox SET status='uploaded',uploaded_at=(
+                         SELECT s.uploaded_at FROM {outbox} s WHERE s.entity_type='spectrum_result'
+                         AND s.entity_id=mes_outbox.record_id)
+                         WHERE status='shared' AND EXISTS (SELECT 1 FROM {outbox} s
+                         WHERE s.entity_type='spectrum_result' AND s.entity_id=mes_outbox.record_id
+                         AND s.status='uploaded')""")
 
     def finish_batch(self, batch_id, when, *, discarded=False):
         with closing(self.connect()) as db, db:
@@ -204,7 +228,10 @@ class Repository:
                     self.write_atomic(path, lambda stream: write_spectrum_csv(stream, archive_spectrum))
                     files.append(path)
                 if mes_payload is not None:
-                    db.execute("INSERT INTO mes_outbox(run_id,record_id,payload) VALUES(?,?,?)",
+                    db.execute("""INSERT INTO mes_outbox(run_id,record_id,payload) VALUES(?,?,?)
+                                   ON CONFLICT(record_id) DO UPDATE SET run_id=excluded.run_id,
+                                   payload=excluded.payload,status='pending',shared_at=NULL,uploaded_at=NULL,
+                                   last_error=NULL,attempts=0""",
                                (cursor.lastrowid, mes_payload["record_id"],
                                 json.dumps(mes_payload, ensure_ascii=False, allow_nan=False)))
                 db.commit()
@@ -255,10 +282,13 @@ class Repository:
         with closing(self.connect()) as db:
             for run_id, in db.execute(
                     """SELECT id FROM runs WHERE time < ? AND
-                       (batch_id IS NULL OR batch_id IN (SELECT id FROM tray_batches WHERE finished IS NOT NULL))""",
+                       (batch_id IS NULL OR batch_id IN (SELECT id FROM tray_batches WHERE finished IS NOT NULL))
+                       AND NOT EXISTS (SELECT 1 FROM mes_outbox m WHERE m.run_id=runs.id
+                                       AND (m.status!='uploaded' OR m.shared_at IS NULL))""",
                     (cutoff,)):
                 self.raw_path(run_id).unlink(missing_ok=True)
                 self.spectrum_path(run_id).unlink(missing_ok=True)
+                self.waveform_path(run_id).unlink(missing_ok=True)
 
     def rows(self, output="", limit=None, after="", before="", *, after_id=0, mode="", batch_id=None):
         with closing(self.connect()) as db:
