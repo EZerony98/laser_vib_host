@@ -12,34 +12,54 @@ import numpy as np
 from src.daq.base_driver import ac_signal
 from src.plc.decisions import REASONS
 from .csv_exporter import write_record_rows
+from .traceability import result_payload
+from .tray_mapping import ProductMappingNotFoundError
 
 LOGGER = logging.getLogger(__name__)
 
 
 class StationRecords:
-    def __init__(self, repo, root, settings):
+    def __init__(self, repo, root, settings, traceability=None):
         self.repo = repo
+        self.traceability = traceability
         self.exports = Path(root) / settings["export_dir"]
         mapping = settings.get("tray_mapping_db")
         self.mapping = (Path(root) / mapping).resolve() if mapping else None
 
-    def find_serial(self, tray, position):
-        if self.mapping is None or not tray or position is None:
-            return ""
+    def find_product(self, identity):
+        tray, position = identity.tray, identity.position
+        if not tray or position is None:
+            return None
+        cycle = self.repo.mapping_cycle(identity.batch_id) if identity.batch_id is not None else None
+        product = None
         try:
-            with closing(sqlite3.connect(self.mapping.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-                row = db.execute(
-                    """SELECT p.product_sn FROM tray_products p JOIN tray_cycles c
-                       ON c.tray_cycle_id=p.tray_cycle_id
-                       WHERE p.tray_id=? AND p.tray_slot=? AND c.status='active'
-                       ORDER BY c.loaded_at DESC LIMIT 1""", (tray, position)).fetchone()
-            return str(row[0]).strip() if row else ""
+            if self.traceability is not None:
+                try:
+                    product = self.traceability.mapping.resolve_product(tray, position, cycle)
+                except ProductMappingNotFoundError:
+                    pass
+            if product is None and self.mapping is not None:
+                with closing(sqlite3.connect(self.mapping.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+                    db.row_factory = sqlite3.Row
+                    row = db.execute("""
+                        SELECT p.product_sn, p.tray_cycle_id, p.tray_id, p.tray_slot
+                        FROM tray_products p JOIN tray_cycles c ON c.tray_cycle_id=p.tray_cycle_id
+                        WHERE p.tray_id=? AND p.tray_slot=?
+                            AND ((? IS NULL AND c.status='active') OR c.tray_cycle_id=?)
+                        ORDER BY c.loaded_at DESC LIMIT 1
+                    """, (str(tray), position, cycle, cycle)).fetchone()
+                    product = dict(row) if row else None
+            if (product and identity.batch_id is not None and cycle is None
+                    and self.repo.mapping_cycle_used(product["tray_cycle_id"])):
+                # A reused pallet must get a fresh run-in binding.
+                return None
         except sqlite3.Error as exc:
             LOGGER.warning("无法读取托盘 %s 点位 %s 的 SN 映射：%s", tray, position, exc)
-            return ""
+        return product
 
     def save(self, identity, outcome, *, archive, mode="production"):
-        serial = identity.serial or self.find_serial(identity.tray, identity.position)
+        product = self.find_product(identity)
+        serial = identity.serial or (str(product["product_sn"]).strip() if product else "")
         identity = replace(identity, serial=serial)
         source = f"托盘 {identity.tray}" if identity.tray else ""
         if identity.position is not None:
@@ -61,10 +81,20 @@ class StationRecords:
             signal, unit = ac_signal(capture.voltage, capture.calibration)
             metrics.update(RMS=float(np.sqrt(np.mean(signal**2))), Vpp=float(np.ptp(signal)))
             metrics["时域单位"] = unit
+        mes_payload = None
+        if self.traceability is not None and mode == "production" and outcome.output in ("OK", "NG"):
+            if product is not None and product["product_sn"] == serial:
+                if self.traceability.client.enabled:
+                    mes_payload = result_payload(identity, product, outcome, metrics, self.traceability.station_code)
+            else:
+                detail = " · ".join(filter(None, (detail, "缺少已核对的托盘 SN 绑定，结果仅本地保存")))
+                LOGGER.warning("MES未入队：托盘 %s 点位 %s 未匹配有效产品绑定", identity.tray, identity.position)
         self.repo.save(source, outcome.output, outcome.attempts, detail, metrics,
                        capture if archive else None,
                        archive_spectrum=capture.spectrum if archive and capture is not None else None,
-                       mode=mode, identity=identity)
+                       mode=mode, identity=identity,
+                       mapping_cycle=product["tray_cycle_id"] if product else None,
+                       mes_payload=mes_payload)
         return source, detail
 
     def finish(self, batch, skipped):

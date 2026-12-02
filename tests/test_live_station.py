@@ -166,9 +166,9 @@ class FinsAutomationTest(unittest.TestCase):
         self.jobs.append(Future())
         return self.jobs[-1]
 
-    def step(self, status=PLC_READY, position=1, time=0, tray=101):
+    def step(self, status=PLC_READY, position=1, time=0, tray=101, retry=False):
         self.plc = PlcState(tray, status, position, 12)
-        self.auto.tick(self.plc, self.setup, True, time)
+        self.auto.tick(self.plc, self.setup, True, time, retry_requested=retry)
 
     def test_forward_skips_hold_done_and_export_completed_tray(self):
         self.step(position=2)
@@ -194,29 +194,53 @@ class FinsAutomationTest(unittest.TestCase):
         self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 0), ("pc_command_word", PC_START)])
         self.assertEqual([result[2].output for result in self.results], ["OK", "NG"])
 
-    def test_retest_stops_and_preserves_current_point(self):
+    def test_retest_does_not_advance_and_releases_only_valid_ng(self):
         self.step(position=2)
+        before = self.writes.copy()
         self.jobs[-1].set_result(Outcome("RET", 2, message="仍需重测"))
         self.step(position=2, time=6.5)
-        self.assertEqual(self.writes[-1], ("pc_command_word", PC_STOP | PC_FAULT))
-        self.assertNotIn(("pc_command_word", PC_DONE), self.writes)
-        self.assertFalse(self.auto.armed)
+        self.assertEqual(self.writes, before)
+        self.assertTrue(self.auto.armed)
         self.assertEqual(self.repo.open_batch(101).pending, 2)
-        self.assertEqual(self.results[0][2].attempts, 2)
         self.step(position=3, time=7)
-        self.assertFalse(self.auto.armed)
+        self.assertIn("等待原点位", self.auto.note)
         self.assertEqual(len(self.jobs), 1)
+        self.step(position=2, time=7.1)
+        self.assertEqual(len(self.jobs), 2)
+        self.assertEqual(self.writes, before)
+        self.jobs[-1].set_result(Outcome("RET", 2, message="仍需重测"))
+        self.step(position=2, time=10)
+        self.step(position=2, time=11)
+        self.assertEqual(len(self.jobs), 2)
+        self.assertIsNone(self.auto.retest.due)
+        self.step(position=2, time=12, retry=True)
+        self.assertEqual(len(self.jobs), 3)
+        self.jobs[-1].set_result(Outcome("NG", 1))
+        self.step(position=2, time=15)
+        self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 0), ("pc_command_word", PC_DONE)])
+        self.assertEqual([result[2].output for result in self.results], ["RET", "RET", "NG"])
+
+    def test_restart_with_plc_one_position_ahead_sends_no_commands(self):
+        self.step(position=1)
+        self.auto = Automation(self.io, SETTINGS["plc_fins"], self.submit, self.report, self.records)
+        before = self.writes.copy()
+        self.step(position=2, time=6)
+        self.assertEqual(before, self.writes)
+        self.assertIn("等待原点位 1", self.auto.note)
+        self.step(position=1, time=7)
+        self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
 
     def test_timeout_and_position_change_cannot_release_previous_result(self):
         for position, time in ((2, 1), (1, 8.5)):
             with self.subTest(position=position, time=time):
                 self.setUp()
                 self.step()
+                before = self.writes.copy()
                 self.jobs[-1].set_result(Outcome("OK", 1))
                 self.step(position=position, time=time)
-                self.assertEqual(self.writes[-1], ("pc_command_word", PC_STOP | PC_FAULT))
+                self.assertEqual(self.writes, before)
                 self.assertTrue(self.cancels[0].is_set())
-                self.assertNotIn(("spectrum_ok_word", 2), self.writes)
+                self.assertEqual(self.repo.open_batch(101).pending, 1)
                 self.assertEqual(self.repo.rows(), [])
 
     def test_restart_reasserts_durable_result_without_reacquiring(self):
@@ -251,7 +275,7 @@ class FinsAutomationTest(unittest.TestCase):
         self.records.save = failing_save
         self.jobs[-1].set_result(Outcome("OK", 1))
         self.step(time=3)
-        self.assertEqual(self.writes[-1], ("pc_command_word", PC_STOP | PC_FAULT))
+        self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
         self.assertNotIn(("pc_command_word", PC_DONE), self.writes)
         self.assertEqual(self.repo.open_batch(101).pending, 1)
         self.assertIn("磁盘已满", self.auto.note)

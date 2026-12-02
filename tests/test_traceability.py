@@ -1,0 +1,167 @@
+from contextlib import contextmanager
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+import numpy as np
+
+from src.algo.fft_asd import BINS, Spectrum
+from src.algo.v34_engine import evaluate
+from src.daq.base_driver import Capture
+from src.plc.fins_automation import Outcome
+from src.storage.sqlite_repo import Repository, RunIdentity
+from src.storage.station_records import StationRecords
+from src.storage.traceability import Traceability, load_traceability
+from src.storage.tray_mapping import ProductMappingNotFoundError
+
+
+def mapping(cycle, loaded_at):
+    return {
+        "tray_cycle_id": cycle, "tray_id": "25", "loaded_at": loaded_at,
+        "items": [{"tray_slot": i, "product_sn": f"{cycle}-SN{i}"} for i in range(1, 11)],
+    }
+
+
+@contextmanager
+def fake_mes():
+    traffic = []
+    state = {"down": True}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            traffic.append((self.path, self.headers.get("Authorization"),
+                            json.loads(body) if "/raw-" not in self.path else body))
+            self.send_response(503 if state["down"] else 200)
+            self.end_headers()
+            self.wfile.write(b'{"id":42}')
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", state, traffic
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class TraceabilityTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.repo = Repository(self.root / "live.db")
+
+    def services(self, url=""):
+        config = load_traceability(self.root, {
+            "mes": {"enabled": bool(url), "base_url": url, "api_token": "mes-fixture"},
+            "mapping_api": {"bind_host": "127.0.0.1", "port": 0, "token": "line-fixture"},
+        })
+        reports = []
+        service = Traceability(self.repo, config, reports.append)
+        return service, StationRecords(self.repo, self.root, {"export_dir": "exports"}, service)
+
+    def deliver_mapping(self, service, payload, token="line-fixture"):
+        request = Request(
+            f"http://127.0.0.1:{service.listener.port}/api/v1/tray-mappings",
+            method="POST", headers={"X-Line-Token": token, "Content-Type": "application/json"},
+            data=json.dumps(payload).encode(),
+        )
+        with urlopen(request, timeout=2) as response:
+            return json.load(response)
+
+    def test_runin_binding_can_be_received_and_late_resend_cannot_reactivate(self):
+        service, _ = self.services()
+        service.start()
+        self.addCleanup(service.stop)
+        first = mapping("A", "2026-12-02T12:00:00+08:00")
+        with self.assertRaises(HTTPError) as failure:
+            self.deliver_mapping(service, first, token="bad")
+        self.assertEqual(failure.exception.code, 401)
+        with self.assertRaises(ProductMappingNotFoundError):
+            service.mapping.resolve_product(25, 1)
+        self.assertEqual(self.deliver_mapping(service, first)["tray_cycle_id"], "A")
+        self.deliver_mapping(service, mapping("B", "2026-12-02T13:00:00+08:00"))
+        self.deliver_mapping(service, first)
+        self.assertEqual(service.mapping.resolve_product("25", 1)["product_sn"], "B-SN1")
+        self.assertEqual(service.mapping.resolve_product("25", 1, "A")["product_sn"], "A-SN1")
+
+    def test_old_config_retains_paths_port_and_station(self):
+        folder = self.root / "old"
+        folder.mkdir()
+        legacy = folder / "config.json"
+        legacy.write_text(json.dumps({"traceability": {
+            "station_code": "SPECTRUM_OLD", "database_path": "data/traceability.db",
+            "mapping_api": {"port": 8766, "token": "line-test"},
+            "mes": {"base_url": "http://127.0.0.1:12345", "api_token": "mes-test"},
+        }}))
+        config = load_traceability(self.root, {"legacy_config": str(legacy)})
+        self.assertEqual(config["database_path"], (folder / "data/traceability.db").resolve())
+        self.assertEqual((config["station_code"], config["mapping_api"]["port"]), ("SPECTRUM_OLD", 8766))
+        self.assertEqual(config["mes"]["base_url"], "http://127.0.0.1:12345")
+
+    def test_upload_retry_persists_and_ret_never_enters_mes(self):
+        with fake_mes() as (url, state, traffic):
+            service, records = self.services(url)
+            service.mapping.save_mapping_batch(mapping("A", "2026-12-02T12:00:00+08:00"))
+            batch = self.repo.begin_batch(25, "C68", "Tester")
+            self.repo.begin_position(batch.id, 1)
+            identity = RunIdentity("C68", "Tester", "25", 1, batch_id=batch.id)
+            records.save(identity, Outcome("RET", 2), archive=False)
+            self.assertEqual(self.repo.pending_mes_count(), 0)
+            self.assertEqual(self.repo.open_batch(25).pending, 1)
+            bins = np.full(BINS, 2, dtype=np.float32)
+            bins[300] = 90
+            spectrum = Spectrum(bins, bins.copy())
+            capture = Capture("AIN3", spectrum)
+            result = evaluate(spectrum)
+            records.save(identity, Outcome("OK", 1, capture, result), archive=True)
+            self.assertEqual(self.repo.rows()[0]["serial"], "A-SN1")
+            before = self.repo.pending_mes(10)
+            self.assertEqual(len(before), 1)
+            self.assertEqual(service.sync()[0], 0)
+            self.assertEqual(self.repo.pending_mes_count(), 1)
+            self.repo.purge_captures(0)
+            self.assertTrue(self.repo.spectrum_path(before[0]["run_id"]).is_file())
+            service, _ = self.services(url)  # Reopen against the same durable outbox.
+            state["down"] = False
+            self.assertEqual(service.sync(), (1, ""))
+            self.assertEqual(self.repo.pending_mes_count(), 0)
+            heartbeat = next(row for row in reversed(traffic) if row[0] == "/api/stations/heartbeat")
+            self.assertEqual(heartbeat[2]["station_code"], "SPECTRUM_01")
+            uploaded = [row for row in traffic if row[0] == "/api/test-records"]
+            self.assertEqual(len(uploaded), 2)
+            self.assertTrue(all(row[1] == "Bearer mes-fixture" for row in uploaded))
+            self.assertEqual({row[2]["entity_id"] for row in uploaded}, {before[0]["record_id"]})
+            self.assertEqual(uploaded[-1][2]["payload"]["product_sn"], "A-SN1")
+            self.assertIn("raw-spectrum", traffic[-1][0])
+
+    def test_active_batch_keeps_mapping_and_later_batch_cannot_reuse_it(self):
+        service, records = self.services()
+        service.mapping.save_mapping_batch(mapping("A", "2026-12-02T12:00:00+08:00"))
+        first = self.repo.begin_batch(25, "C68", "")
+        self.repo.begin_position(first.id, 1)
+        records.save(RunIdentity(tray="25", position=1, batch_id=first.id), Outcome("OK", 1), archive=False)
+        service.mapping.save_mapping_batch(mapping("B", "2026-12-02T13:00:00+08:00"))
+        self.repo.begin_position(first.id, 2)
+        records.save(RunIdentity(tray="25", position=2, batch_id=first.id), Outcome("NG", 1), archive=False)
+        self.assertEqual(self.repo.rows()[0]["serial"], "A-SN2")
+        now = datetime.now().isoformat()
+        self.repo.finish_batch(first.id, now)
+        second = self.repo.begin_batch(25, "C68", "")
+        self.repo.begin_position(second.id, 1)
+        records.save(RunIdentity(tray="25", position=1, batch_id=second.id), Outcome("OK", 1), archive=False)
+        self.assertEqual(self.repo.rows()[0]["serial"], "B-SN1")
+        self.repo.finish_batch(second.id, now)
+        third = self.repo.begin_batch(25, "C68", "")
+        self.repo.begin_position(third.id, 1)
+        records.save(RunIdentity(tray="25", position=1, batch_id=third.id), Outcome("OK", 1), archive=False)
+        self.assertEqual(self.repo.rows()[0]["serial"], "")

@@ -12,6 +12,7 @@ def main():
     parser = argparse.ArgumentParser(description="单工位 V3.4 激光频谱测试")
     parser.add_argument("--windowed", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--live", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--legacy-config", type=Path, help="旧频谱程序 config.json 的路径")
     parser.add_argument("--check-hardware", action="store_true", help="只读检查 PLC 和 LabJack 连接")
     parser.add_argument("--daq", choices=("legacy_usb", "laser_ethernet"),
                         help="选择实机 LabJack 的接线配置")
@@ -30,6 +31,7 @@ def main():
     from PyQt6.QtCore import QLockFile
     from PyQt6.QtWidgets import QApplication, QMessageBox
     from src.ui.main_window import MainWindow
+    from src.storage.traceability import load_traceability
 
     app = QApplication(sys.argv[:1])
     app.setStyle("Fusion")
@@ -47,7 +49,11 @@ def main():
         handler = RotatingFileHandler(logs / "station.log", maxBytes=2_000_000, backupCount=3, encoding="utf-8")
         logging.basicConfig(level=logging.INFO, handlers=[handler],
                             format="%(asctime)s %(levelname)s %(message)s")
-        window = MainWindow(root, config)
+        trace_settings = dict(config.get("traceability", {}))
+        if args.legacy_config:
+            trace_settings["legacy_config"] = str(args.legacy_config.resolve())
+        trace = load_traceability(root, trace_settings)
+        window = MainWindow(root, config, traceability_config=trace)
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as exc:
         logging.getLogger(__name__).exception("启动失败")
         QMessageBox.critical(None, "频谱上位机启动失败", str(exc))

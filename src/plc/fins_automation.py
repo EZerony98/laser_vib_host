@@ -79,6 +79,13 @@ class Running:
     future: object
 
 
+@dataclass(frozen=True)
+class Retest:
+    position: int
+    reason: str
+    due: float | None = None
+
+
 class Automation:
     def __init__(self, io, config, submit, report, records):
         self.io = io
@@ -86,6 +93,8 @@ class Automation:
         if not 1 <= self.limit <= 15:
             raise ValueError("FINS 点位数须为 1 至 15")
         self.resume_stable_sec = max(0, config.get("auto_resume_stable_sec", 1.0))
+        self.extra_retest_rounds = max(0, int(config.get("same_position_retry_rounds", 1)))
+        self.retest_interval = max(0, config.get("same_position_retry_delay_ms", 350)) / 1000
         self.submit = submit
         self.report = report
         self.records = records
@@ -94,6 +103,8 @@ class Automation:
         self.pending_command = None
         self.batch = None
         self.running = None
+        self.retest = None
+        self.retest_rounds = 0
         self.retiring = None
         self.done_at = None
         self.tray_complete = False
@@ -130,6 +141,7 @@ class Automation:
         self.faulted = fault
         self.note = message
         self.done_at = None
+        self.retest = None
         self.cancel_capture()
 
     def pause(self, message):
@@ -161,7 +173,7 @@ class Automation:
             self.resume_since = now
         return now - self.resume_since >= self.resume_stable_sec
 
-    def tick(self, plc, setup, device_ready, now, *, is_requested=None):
+    def tick(self, plc, setup, device_ready, now, *, is_requested=None, retry_requested=False):
         self.flush_command()
         if setup is None:
             if self.armed:
@@ -173,12 +185,12 @@ class Automation:
                 self.note = plc.fault
         else:
             try:
-                self.advance(plc, setup, device_ready, now, is_requested)
+                self.advance(plc, setup, device_ready, now, is_requested, retry_requested)
             except (sqlite3.Error, ValueError) as exc:
                 self.stop(f"自动化中止 · {exc}", fault=True)
         self.flush_command()
 
-    def advance(self, plc, setup, device_ready, now, is_requested):
+    def advance(self, plc, setup, device_ready, now, is_requested, retry_requested):
         if not self.armed:
             if not device_ready or self.worker_busy:
                 self.note = "等待 LabJack 连接"
@@ -186,6 +198,12 @@ class Automation:
             if plc.complete:
                 self.note = "等待 PLC 复位整托完成信号"
                 return
+            if plc.tray > 0:
+                saved = self.records.repo.open_batch(plc.tray)
+                if saved is not None and saved.pending not in (None, plc.position):
+                    self.note = (f"托盘 {plc.tray} 等待原点位 {saved.pending} 重测"
+                                 f" · PLC 当前点位 {plc.position}")
+                    return
             self.command(0)
             self.armed = True
             self.faulted = False
@@ -200,6 +218,9 @@ class Automation:
             self.check_running(plc, setup, now, is_requested)
             return
         if self.worker_busy:
+            return
+        if self.retest is not None:
+            self.advance_retest(plc, device_ready, now, is_requested, retry_requested)
             return
 
         if self.done_at is not None:
@@ -233,6 +254,10 @@ class Automation:
             self.pause(f"托盘已改变，等待原托盘 {self.batch.tray}")
             return
 
+        if self.batch.pending is not None and (plc.complete or self.batch.pending != plc.position):
+            self.note = (f"托盘 {self.batch.tray} 等待原点位 {self.batch.pending} 重测"
+                         f" · PLC 当前点位 {plc.position}")
+            return
         if self.restore_mask:
             self.io.write("spectrum_ok_word", self.mask)
             self.restore_mask = False
@@ -248,9 +273,43 @@ class Automation:
         elif self.batch.pending not in (None, plc.position) or plc.position in self.batch.skipped(self.limit):
             self.stop(f"PLC 点位 {plc.position} 与托盘断点不符，请确认点位后重新进入自动化", fault=True)
         else:
+            self.retest_rounds = 0
             self.start_position(plc.position, now, is_requested)
 
-    def start_position(self, position, now, is_requested):
+    def hold_for_retest(self, reason, now, *, automatic=False):
+        position = self.running.position
+        self.cancel_capture()
+        due = None
+        if automatic and self.retest_rounds < self.extra_retest_rounds:
+            due = now + self.retest_interval
+        self.retest = Retest(position, reason, due)
+        self.note = f"点位 {position} 待重测 · {reason}"
+
+    def advance_retest(self, plc, device_ready, now, is_requested, retry_requested):
+        retest = self.retest
+        if not self.at_position(plc, retest.position):
+            self.note = (f"托盘 {self.batch.tray} 点位 {retest.position} 待重测"
+                         f" · PLC 当前托盘 {plc.tray} / 点位 {plc.position}，等待原点位到位")
+            return
+        if not device_ready:
+            self.note = f"点位 {retest.position} 待重测 · 等待 LabJack 就绪"
+            return
+        if retry_requested or (retest.due is not None and now >= retest.due):
+            if is_requested is not None and not is_requested():
+                return
+            self.retest = None
+            self.retest_rounds += 1
+            # DM3500 stays at START between captures; reassert only after a PLC pause.
+            restore = self.restore_mask
+            if restore:
+                self.io.write("spectrum_ok_word", self.mask)
+                self.restore_mask = False
+            self.start_position(retest.position, now, is_requested, send_start=restore)
+        else:
+            action = "自动原位重测" if retest.due is not None else "点击重测当前点位"
+            self.note = f"点位 {retest.position} · {retest.reason} · {action}"
+
+    def start_position(self, position, now, is_requested, *, send_start=True):
         if is_requested is not None and not is_requested():
             self.stop("已退出自动化", fault=False)
             return
@@ -261,7 +320,8 @@ class Automation:
         if is_requested is not None and not is_requested():
             self.stop("已退出自动化", fault=False)
             return
-        self.command(PC_START)
+        if send_start:
+            self.command(PC_START)
         self.running = Running(position, deadline, cancel, self.submit(cancel, deadline))
         self.note = f"托盘 {self.batch.tray} · 点位 {position} · 采集中"
 
@@ -281,10 +341,10 @@ class Automation:
     def check_running(self, plc, setup, now, is_requested):
         running = self.running
         if not self.at_position(plc, running.position):
-            self.stop("采集中 PLC 到位、托盘或位置已改变", fault=True)
+            self.hold_for_retest("采集中 PLC 到位、托盘或位置已改变", now)
             return
         if now >= running.deadline:
-            self.stop("V3.4 测试超过 8.5 s", fault=True)
+            self.hold_for_retest("V3.4 测试超过 8.5 s", now)
             return
         if not running.future.done():
             return
@@ -295,14 +355,14 @@ class Automation:
         try:
             source, detail = self.records.save(identity, outcome, archive=setup.archive)
         except (OSError, sqlite3.Error, ValueError) as exc:
-            self.stop(f"检测记录保存失败 · {exc}", fault=True)
+            self.hold_for_retest(f"检测记录保存失败 · {exc}", now)
             self.report("", self.note, Outcome("RET", outcome.attempts))
             return
-        self.running = None
         self.report(source, detail, outcome)
         if outcome.output == "RET":
-            self.stop(f"点位 {running.position} 需重测 · {detail}", fault=True)
+            self.hold_for_retest(detail or "判定仍需重测", now, automatic=True)
             return
+        self.running = None
 
         # Keep the committed result for reassertion if PLC changes state or a write times out.
         results = {**self.batch.results, running.position: outcome.output}

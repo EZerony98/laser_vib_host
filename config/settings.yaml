@@ -40,6 +40,8 @@ plc_fins:
   heartbeat_interval_ms: 1000
   heartbeat_timeout_sec: 3.0
   auto_resume_stable_sec: 1.0
+  same_position_retry_rounds: 1     # 单轮补采仍 RET 后额外在原位再跑 1 轮
+  same_position_retry_delay_ms: 350
   positions_per_tray: 10
   addresses:
     tray_id: {area: DM, address: 3008}
@@ -62,3 +64,8 @@ storage:
   auto_archive_raw: true             # 全量时域 NPZ 与 1 Hz 双网格频谱 CSV
   raw_retention_days: 90
   tray_mapping_db: ""                # 可选，指向旧工位的只读 traceability.db
+
+traceability:
+  legacy_config: ""                    # 旧频谱 config.json 的绝对路径，沿用接口、令牌和绑定库
+  # 无旧配置时，默认使用 data/traceability.db、TCP 8765 和本项目的旧站点 MES 地址
+  # 可用 SPECTRUM_MAPPING_TOKEN、MES_API_TOKEN 从工控机环境传入令牌

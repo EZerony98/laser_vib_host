@@ -72,6 +72,19 @@ class Repository:
                     WHERE batch_id IS NOT NULL AND output IN ('OK', 'NG');
             """)
 
+            batch_columns = {column[1] for column in db.execute("PRAGMA table_info(tray_batches)")}
+            if "mapping_cycle" not in batch_columns:
+                db.execute("ALTER TABLE tray_batches ADD COLUMN mapping_cycle TEXT")
+            db.executescript("""
+                CREATE UNIQUE INDEX IF NOT EXISTS one_batch_per_mapping ON tray_batches(mapping_cycle);
+                CREATE TABLE IF NOT EXISTS mes_outbox (
+                    run_id INTEGER PRIMARY KEY REFERENCES runs(id),
+                    record_id TEXT UNIQUE NOT NULL, payload TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT, uploaded_at TEXT
+                );
+            """)
+
     def connect(self):
         return sqlite3.connect(self.path, timeout=0.5)
 
@@ -116,6 +129,37 @@ class Repository:
             if changed != 1:
                 raise ValueError("托盘断点已改变，无法开始采集")
 
+    def mapping_cycle(self, batch_id):
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT mapping_cycle FROM tray_batches WHERE id=?", (batch_id,)).fetchone()
+        return row[0] if row else None
+
+    def mapping_cycle_used(self, cycle):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT 1 FROM tray_batches WHERE mapping_cycle=?", (cycle,)).fetchone() is not None
+
+    def pending_mes(self, limit):
+        with closing(self.connect()) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute("""
+                SELECT o.run_id, o.record_id, o.payload, r.raw_saved, r.spectrum_saved, r.source
+                FROM mes_outbox o JOIN runs r ON r.id=o.run_id
+                WHERE o.status='pending' ORDER BY o.attempts, o.run_id LIMIT ?
+            """, (limit,))]
+
+    def pending_mes_count(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT count(*) FROM mes_outbox WHERE status='pending'").fetchone()[0]
+
+    def finish_mes(self, run_id, error=None):
+        with closing(self.connect()) as db, db:
+            if error is None:
+                db.execute("""UPDATE mes_outbox SET status='uploaded', uploaded_at=?, last_error=NULL
+                           WHERE run_id=?""", (datetime.now().isoformat(timespec="seconds"), run_id))
+            else:
+                db.execute("UPDATE mes_outbox SET attempts=attempts+1,last_error=? WHERE run_id=?",
+                           (error, run_id))
+
     def finish_batch(self, batch_id, when, *, discarded=False):
         with closing(self.connect()) as db, db:
             changed = db.execute(
@@ -126,10 +170,17 @@ class Repository:
                 raise ValueError("托盘仍有待测点位或断点已关闭")
 
     def save(self, source, output, attempts, detail, metrics, capture=None, *,
-             archive_spectrum=None, mode="production", identity=RunIdentity()):
+             archive_spectrum=None, mode="production", identity=RunIdentity(),
+             mapping_cycle=None, mes_payload=None):
         with closing(self.connect()) as db:
             files = []
             try:
+                if identity.batch_id is not None and mapping_cycle is not None:
+                    changed = db.execute("""UPDATE tray_batches SET mapping_cycle=?
+                            WHERE id=? AND (mapping_cycle IS NULL OR mapping_cycle=?)""",
+                            (mapping_cycle, identity.batch_id, mapping_cycle)).rowcount
+                    if changed != 1:
+                        raise ValueError("托盘的 SN 绑定批次已改变")
                 if identity.batch_id is not None and output in ("OK", "NG"):
                     changed = db.execute(
                         "UPDATE tray_batches SET pending=NULL WHERE id=? AND pending=? AND finished IS NULL",
@@ -152,6 +203,10 @@ class Repository:
                     path = self.spectrum_path(cursor.lastrowid)
                     self.write_atomic(path, lambda stream: write_spectrum_csv(stream, archive_spectrum))
                     files.append(path)
+                if mes_payload is not None:
+                    db.execute("INSERT INTO mes_outbox(run_id,record_id,payload) VALUES(?,?,?)",
+                               (cursor.lastrowid, mes_payload["record_id"],
+                                json.dumps(mes_payload, ensure_ascii=False, allow_nan=False)))
                 db.commit()
                 return cursor.lastrowid
             except (OSError, ValueError, sqlite3.Error):

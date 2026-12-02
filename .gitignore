@@ -13,3 +13,4 @@ build/
 *.py[cod]
 .env.*
 /tests/fixtures/reports/
+/config/legacy_spectrum.json

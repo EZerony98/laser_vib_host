@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from statistics import median
 
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit,
                              QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
                              QSplitter, QVBoxLayout, QWidget)
@@ -20,6 +20,7 @@ from src.storage.csv_exporter import write_records, write_snapshot
 from src.storage.excel_exporter import export_history
 from src.storage.sqlite_repo import Repository, RunIdentity
 from src.storage.station_records import StationRecords
+from src.storage.traceability import Traceability
 from src.workers.live_station import LiveStation
 from .eng_view import EngineeringView
 from .prod_view import ProductionView, frame, label
@@ -28,7 +29,9 @@ LOGGER = logging.getLogger(__name__)
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, root, config, database=None, *, live_factory=LiveStation):
+    traceability_status = pyqtSignal(str)
+
+    def __init__(self, root, config, database=None, *, live_factory=LiveStation, traceability_config=None):
         super().__init__()
         self.root = Path(root)
         self.config = config
@@ -40,7 +43,9 @@ class MainWindow(QMainWindow):
         storage = config["storage"]
         self.repo = Repository(database or self.root / storage["sqlite_path"])
         self.repo.purge_captures(storage["raw_retention_days"])
-        self.records = StationRecords(self.repo, self.root, storage)
+        self.traceability = (Traceability(self.repo, traceability_config, self.traceability_status.emit)
+                             if traceability_config is not None else None)
+        self.records = StationRecords(self.repo, self.root, storage, self.traceability)
         self.live = live_factory(config, daq, calibration, self.records, self)
         self.closing = self.manual_active = self.manual_stopping = False
         self.manual_tray_edited = False
@@ -94,6 +99,8 @@ class MainWindow(QMainWindow):
         acquisition = QHBoxLayout()
         self.manual_button = self.action(acquisition, "手动采集", self.toggle_manual)
         self.automatic = self.action(acquisition, "进入自动化", self.toggle_auto)
+        self.retry_button = self.action(acquisition, "重测当前点位", self.live.retry_current)
+        self.retry_button.setEnabled(False)
         channel = f"AIN{daq['ain_channel']}"
         self.daq_status = label("T7 连接中", "small")
         acquisition.addWidget(self.daq_status)
@@ -133,6 +140,8 @@ class MainWindow(QMainWindow):
         activity = QHBoxLayout()
         self.health = label("近 20 台 FH 中位 —", "small")
         activity.addWidget(self.health)
+        self.mes_status = label("MES · 待连接" if self.traceability else "MES · 未启用", "small")
+        activity.addWidget(self.mes_status)
         activity.addStretch()
         self.process_log = QPlainTextEdit(readOnly=True)
         self.process_log.setMaximumBlockCount(200)
@@ -156,7 +165,16 @@ class MainWindow(QMainWindow):
         self.live.preview.connect(self.update_preview)
         self.live.retrying.connect(self.show_retry)
         self.refresh()
+        if self.traceability is not None:
+            self.traceability_status.connect(self.show_traceability_status)
+            self.traceability.start()
         self.live.start()
+
+    def show_traceability_status(self, message):
+        if message.startswith("MES"):
+            self.mes_status.setText(message.split(" · ", 2)[0])
+            self.mes_status.setToolTip(message)
+        self.append_log(message)
 
     @staticmethod
     def action(layout, title, callback):
@@ -295,6 +313,7 @@ class MainWindow(QMainWindow):
         self.automatic.setEnabled(not self.closing and (
             self.live.auto_setup is not None or (idle and t7_ready and plc is not None and not plc.fault
                                                  and not plc.complete)))
+        self.retry_button.setEnabled(bool(not self.closing and state and state.retry_ready))
         for widget in (self.choose_product_button, self.edit_product_button, self.operator_input, self.tray_input,
                        self.serial_input, self.archive_spectrum, self.settings_button, self.prod.log, self.eng.records):
             widget.setEnabled(idle)
@@ -368,6 +387,12 @@ class MainWindow(QMainWindow):
     def update_live(self, state):
         previous, self.live_state = self.live_state, state
         plc = state.plc
+        if self.traceability is not None:
+            self.traceability.state = (
+                bool(plc and state.device_ready), "running" if state.running or self.manual_active else "idle",
+                {"plc_connected": plc is not None, "labjack_connected": state.device_ready,
+                 "operator_mode": "V3.4", "plc_heartbeat_stale": state.heartbeat_stale},
+            )
         self.daq_status.setText("T7 已连接" if state.device_ready else "T7 待连接")
         self.daq_status.setToolTip(state.device)
         if plc is None:
@@ -397,6 +422,8 @@ class MainWindow(QMainWindow):
 
         note = state.note or "手动采集 / 进入自动化"
         if state.faulted and (not previous or not previous.faulted) and not self.manual_active:
+            self.prod.paint_verdict("RET", note)
+        elif state.retry_ready and (not previous or not previous.retry_ready):
             self.prod.paint_verdict("RET", note)
         elif state.running and (not previous or not previous.running):
             self.prod.paint_verdict("BUSY", note)
@@ -439,6 +466,8 @@ class MainWindow(QMainWindow):
                 self.live.finished.connect(self.close)
                 self.live.shutdown()
             return
+        if self.traceability is not None:
+            self.traceability.stop()
         super().closeEvent(event)
 
     def batch_rows(self, limit=None):

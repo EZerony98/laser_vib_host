@@ -98,6 +98,7 @@ class StationState:
     skipped: int
     saved_path: str
     note: str
+    retry_ready: bool = False
 
 
 class LiveStation(QThread):
@@ -117,12 +118,18 @@ class LiveStation(QThread):
         self.auto_setup = None
         self.manual_request = None
         self.exiting = Event()
+        self.retry_request = Event()
 
     def set_armed(self, setup: AutoSetup | None):
         if setup is not None and self.manual_request is not None:
             return False
+        self.retry_request.clear()
         self.auto_setup = setup
         return True
+
+    def retry_current(self):
+        if self.auto_setup is not None:
+            self.retry_request.set()
 
     def start_manual(self, identity, archive):
         if self.auto_setup is not None or self.manual_request is not None or self.exiting.is_set():
@@ -256,8 +263,11 @@ class LiveStation(QThread):
                 # Reload the request after network reads, which may outlast a click on Stop.
                 if self.auto_setup is not setup or self.exiting.is_set():
                     setup = None
+                retry = self.retry_request.is_set()
+                self.retry_request.clear()
                 auto.tick(plc, setup, device_ready and pending_probe is None, monotonic(),
-                          is_requested=lambda: self.auto_setup is setup and not self.exiting.is_set())
+                          is_requested=lambda: self.auto_setup is setup and not self.exiting.is_set(),
+                          retry_requested=retry)
             except Exception as exc:
                 plc = None
                 remote_heartbeat = None
@@ -275,12 +285,15 @@ class LiveStation(QThread):
                 self.auto_setup = None
                 device_ready = False
             batch = auto.batch
+            retry_ready = bool(plc and auto.armed and not auto.paused and device_ready
+                               and not auto.worker_busy and auto.retest is not None
+                               and auto.retest.due is None and auto.at_position(plc, auto.retest.position))
             current = StationState(plc, stale, device_text, device_ready,
                                    auto.armed, auto.paused, auto.faulted, auto.running is not None,
                                    auto.done_at is not None, batch.id if batch else None,
                                    len(batch.results) if batch else 0,
                                    len(batch.skipped(auto.limit, finished=auto.tray_complete)) if batch else 0,
-                                   str(auto.saved_path or ""), note)
+                                   str(auto.saved_path or ""), note, retry_ready)
             if current != previous:
                 if note and (previous is None or note != previous.note):
                     LOGGER.info("%s", note)
