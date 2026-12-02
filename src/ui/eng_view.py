@@ -26,6 +26,7 @@ class EngineeringView(QWidget):
         self.comparison = None
         self.reset_frequency_range = True
         layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
         splitter = QSplitter()
         layout.addWidget(splitter)
         left = frame()
@@ -46,6 +47,7 @@ class EngineeringView(QWidget):
         self.wave = self.plot(wave_column, "时间", "s", "振动", "mm/s²")
         self.stats = label("等待采集", "small")
         wave_column.addWidget(self.stats)
+        self.set_zoom()
         heading = QHBoxLayout()
         heading.addWidget(label("频谱 ASD", "heading"))
         heading.addStretch()
@@ -192,6 +194,7 @@ class EngineeringView(QWidget):
     @staticmethod
     def plot(layout, x, xu, y, yu):
         chart = pg.PlotWidget(background="#070b11")
+        chart.setMinimumHeight(140)
         chart.setLabel("bottom", x, units=xu)
         chart.setLabel("left", y, units=yu)
         chart.showGrid(x=True, y=True, alpha=0.17)

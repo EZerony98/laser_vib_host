@@ -15,5 +15,7 @@ QHeaderView::section { background: #172131; color: #94a3b8; border: none; paddin
 QProgressBar { background: #172131; border-radius: 3px; border: 1px solid #243247; }
 QProgressBar::chunk { background: #38bdf8; }
 QSplitter::handle { background: #243247; }
+QSplitter#measurementSplit::handle:vertical { background: #243247; border: 2px solid #0b1017; }
+QSplitter#measurementSplit::handle:vertical:hover { background: #38bdf8; }
 QLineEdit, QPlainTextEdit, QDateEdit { background: #0d131d; color: #e2e8f0; border: 1px solid #2b3c54; border-radius: 4px; padding: 4px 7px; }
 QLineEdit:focus, QDateEdit:focus { border-color: #38bdf8; }

@@ -131,6 +131,8 @@ class MainWindow(QMainWindow):
         outer.addWidget(controls)
 
         split = self.splitter = QSplitter(Qt.Orientation.Vertical)
+        split.setObjectName("measurementSplit")
+        split.setHandleWidth(8)
         self.eng = EngineeringView(calibration, baseline, daq)
         self.eng.tabs.setTabVisible(self.eng.tabs.count() - 1, False)
         self.eng.tabs.hide()
@@ -138,9 +140,11 @@ class MainWindow(QMainWindow):
         self.prod = ProductionView()
         split.addWidget(self.prod)
         split.setChildrenCollapsible(False)
-        split.setStretchFactor(0, 0)
+        split.setStretchFactor(0, 1)
         split.setStretchFactor(1, 1)
-        split.setSizes([210, 355])
+        # Qt normalizes these weights to the available height and keeps the divider draggable.
+        split.setSizes([520, 480])
+        split.handle(1).setToolTip("拖动调整图表与测试记录的高度")
         outer.addWidget(split, 1)
 
         activity = QHBoxLayout()
