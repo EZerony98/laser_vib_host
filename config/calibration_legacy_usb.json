@@ -1,0 +1,8 @@
+{
+  "signal_mode": "ACCELERATION",
+  "sensitivity_mv_per_g": 118.12679178009587,
+  "sensitivity_v_per_m_s2": 0.012045580476523163,
+  "velocity_mm_s_per_v": 1.0,
+  "calibration_gain": 1.0,
+  "fft_window": "HANN"
+}

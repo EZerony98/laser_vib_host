@@ -1,0 +1,330 @@
+"""The previous spectrum station's maintained per-position FINS handshake."""
+from dataclasses import dataclass, replace
+import sqlite3
+from threading import Event
+
+from src.storage.sqlite_repo import RunIdentity
+
+PC_START, PC_STOP, PC_DONE, PC_FAULT = (1, 2, 4, 8)
+PLC_EMERGENCY, PLC_READY, PLC_COMPLETE, PLC_FAULT = (1, 2, 4, 8)
+CYCLE_SECONDS = 8.5
+
+
+@dataclass(frozen=True)
+class PlcState:
+    tray: int
+    status: int
+    position: int
+    heartbeat: int
+
+    @property
+    def ready(self):
+        return bool(self.status & PLC_READY)
+
+    @property
+    def complete(self):
+        return bool(self.status & PLC_COMPLETE)
+
+    @property
+    def fault(self):
+        if self.status & PLC_EMERGENCY:
+            return "PLC 急停"
+        if self.status & PLC_FAULT:
+            return "PLC 故障"
+        return ""
+
+
+class LegacyFins:
+    def __init__(self, client, config):
+        self.client = client
+        self.addresses = {key: (value["area"], value["address"])
+                          for key, value in config["addresses"].items()}
+
+    def read(self):
+        tray = self.client.read_words(*self.addresses["tray_id"], 1)[0]
+        fields = [self.addresses[key] for key in ("plc_status_word", "current_position", "plc_heartbeat")]
+        if len({area for area, _ in fields}) == 1:
+            first = min(addr for _, addr in fields)
+            last = max(addr for _, addr in fields)
+            if last - first <= 16:
+                values = self.client.read_words(fields[0][0], first, last - first + 1)
+                return PlcState(tray, *(values[addr - first] for _, addr in fields))
+        return PlcState(tray, *(self.client.read_words(area, addr, 1)[0] for area, addr in fields))
+
+    def write(self, key, value):
+        self.client.write_words(*self.addresses[key], [value])
+
+
+@dataclass(frozen=True)
+class Outcome:
+    output: str
+    attempts: int
+    capture: object = None
+    result: object = None
+    message: str = ""
+
+
+@dataclass(frozen=True)
+class AutoSetup:
+    model: str
+    operator: str
+    archive: bool
+
+
+@dataclass
+class Running:
+    position: int
+    deadline: float
+    cancel: Event
+    future: object
+
+
+class Automation:
+    def __init__(self, io, config, submit, report, records):
+        self.io = io
+        self.limit = config["positions_per_tray"]
+        if not 1 <= self.limit <= 15:
+            raise ValueError("FINS 点位数须为 1 至 15")
+        self.resume_stable_sec = max(0, config.get("auto_resume_stable_sec", 1.0))
+        self.submit = submit
+        self.report = report
+        self.records = records
+        self.armed = self.paused = self.faulted = False
+        self.resume_since = None
+        self.pending_command = None
+        self.batch = None
+        self.running = None
+        self.retiring = None
+        self.done_at = None
+        self.tray_complete = False
+        self.restore_mask = False
+        self.saved_path = None
+        self.note = ""
+
+    @property
+    def worker_busy(self):
+        return self.running is not None or (self.retiring is not None and not self.retiring.done())
+
+    @property
+    def mask(self):
+        return sum(1 << position for position, output in self.batch.results.items() if output == "OK")
+
+    def command(self, value):
+        self.io.write("pc_command_word", value)
+
+    def flush_command(self):
+        if self.pending_command is not None:
+            self.command(self.pending_command)
+            self.pending_command = None
+
+    def cancel_capture(self):
+        if self.running is not None:
+            self.running.cancel.set()
+            self.retiring = self.running.future
+            self.running = None
+
+    def stop(self, message, *, fault):
+        if self.armed:
+            self.pending_command = PC_STOP | (PC_FAULT if fault else 0)
+        self.armed = self.paused = False
+        self.faulted = fault
+        self.note = message
+        self.done_at = None
+        self.cancel_capture()
+
+    def pause(self, message):
+        if not self.armed:
+            return
+        if not self.paused:
+            self.cancel_capture()
+            self.done_at = None
+            self.restore_mask = True
+            self.pending_command = 0
+        self.paused = True
+        self.resume_since = None
+        self.note = f"自动化暂停 · {message}"
+
+    def resume_ready(self, plc, device_ready, now):
+        if self.batch is not None and not self.tray_complete:
+            if plc.tray != self.batch.tray:
+                self.note = f"自动化暂停 · 等待原托盘 {self.batch.tray}"
+                self.resume_since = None
+                return False
+            if plc.ready and not plc.complete and self.batch.pending not in (None, plc.position):
+                self.note = f"自动化暂停 · 等待原点位 {self.batch.pending}"
+                self.resume_since = None
+                return False
+        if not device_ready or self.worker_busy:
+            self.resume_since = None
+            return False
+        if self.resume_since is None:
+            self.resume_since = now
+        return now - self.resume_since >= self.resume_stable_sec
+
+    def tick(self, plc, setup, device_ready, now, *, is_requested=None):
+        self.flush_command()
+        if setup is None:
+            if self.armed:
+                self.stop("已退出自动化", fault=False)
+        elif plc.fault:
+            if self.armed:
+                self.pause(plc.fault)
+            else:
+                self.note = plc.fault
+        else:
+            try:
+                self.advance(plc, setup, device_ready, now, is_requested)
+            except (sqlite3.Error, ValueError) as exc:
+                self.stop(f"自动化中止 · {exc}", fault=True)
+        self.flush_command()
+
+    def advance(self, plc, setup, device_ready, now, is_requested):
+        if not self.armed:
+            if not device_ready or self.worker_busy:
+                self.note = "等待 LabJack 连接"
+                return
+            if plc.complete:
+                self.note = "等待 PLC 复位整托完成信号"
+                return
+            self.command(0)
+            self.armed = True
+            self.faulted = False
+            self.batch = None
+            self.tray_complete = False
+            self.saved_path = None
+        if self.paused:
+            if not self.resume_ready(plc, device_ready, now):
+                return
+            self.paused = False
+        if self.running is not None:
+            self.check_running(plc, setup, now, is_requested)
+            return
+        if self.worker_busy:
+            return
+
+        if self.done_at is not None:
+            if plc.complete or not plc.ready or (plc.tray == self.batch.tray and plc.position > self.done_at):
+                self.command(0)
+                self.done_at = None
+            elif plc.tray != self.batch.tray or plc.position != self.done_at:
+                self.stop("PLC 未确认当前点位完成就更换了托盘或位置", fault=True)
+                return
+            else:
+                return
+
+        if self.tray_complete:
+            if plc.complete:
+                return
+            self.batch = None
+            self.tray_complete = False
+            self.saved_path = None
+
+        if not (plc.ready or plc.complete):
+            self.note = "等待 PLC 点位到位"
+            return
+        tray = self.batch.tray if plc.complete and plc.tray == 0 and self.batch else plc.tray
+        if tray <= 0 or (not plc.complete and not 1 <= plc.position <= self.limit):
+            self.note = f"等待有效 PLC 托盘号或点位（{plc.tray} / {plc.position}）"
+            return
+        if self.batch is None:
+            self.batch = self.records.repo.begin_batch(tray, setup.model, setup.operator)
+            self.restore_mask = True
+        elif self.batch.tray != tray:
+            self.pause(f"托盘已改变，等待原托盘 {self.batch.tray}")
+            return
+
+        if self.restore_mask:
+            self.io.write("spectrum_ok_word", self.mask)
+            self.restore_mask = False
+        if plc.complete:
+            self.finish_tray()
+        elif plc.position in self.batch.results and self.batch.pending is None:
+            if is_requested is not None and not is_requested():
+                self.stop("已退出自动化", fault=False)
+                return
+            self.command(PC_DONE)
+            self.done_at = plc.position
+            self.note = f"点位 {plc.position} 已完成，等待 PLC 确认"
+        elif self.batch.pending not in (None, plc.position) or plc.position in self.batch.skipped(self.limit):
+            self.stop(f"PLC 点位 {plc.position} 与托盘断点不符，请确认点位后重新进入自动化", fault=True)
+        else:
+            self.start_position(plc.position, now, is_requested)
+
+    def start_position(self, position, now, is_requested):
+        if is_requested is not None and not is_requested():
+            self.stop("已退出自动化", fault=False)
+            return
+        self.records.repo.begin_position(self.batch.id, position)
+        self.batch = replace(self.batch, pending=position)
+        deadline = now + CYCLE_SECONDS
+        cancel = Event()
+        if is_requested is not None and not is_requested():
+            self.stop("已退出自动化", fault=False)
+            return
+        self.command(PC_START)
+        self.running = Running(position, deadline, cancel, self.submit(cancel, deadline))
+        self.note = f"托盘 {self.batch.tray} · 点位 {position} · 采集中"
+
+    def finish_tray(self):
+        if self.batch.pending is not None:
+            self.stop(f"PLC 发出整托完成，点位 {self.batch.pending} 仍需测试", fault=True)
+            return
+        skipped = self.batch.skipped(self.limit, finished=True)
+        try:
+            self.saved_path = self.records.finish(self.batch, skipped)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self.stop(f"整托 CSV 保存失败 · {exc}", fault=True)
+            return
+        self.tray_complete = True
+        self.note = f"整托完成 · 实测 {len(self.batch.results)} / 跑合跳过 {len(skipped)} · 记录已保存"
+
+    def check_running(self, plc, setup, now, is_requested):
+        running = self.running
+        if not self.at_position(plc, running.position):
+            self.stop("采集中 PLC 到位、托盘或位置已改变", fault=True)
+            return
+        if now >= running.deadline:
+            self.stop("V3.4 测试超过 8.5 s", fault=True)
+            return
+        if not running.future.done():
+            return
+
+        outcome = running.future.result()
+        identity = RunIdentity(self.batch.model, self.batch.operator, str(self.batch.tray),
+                               running.position, batch_id=self.batch.id)
+        try:
+            source, detail = self.records.save(identity, outcome, archive=setup.archive)
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self.stop(f"检测记录保存失败 · {exc}", fault=True)
+            self.report("", self.note, Outcome("RET", outcome.attempts))
+            return
+        self.running = None
+        self.report(source, detail, outcome)
+        if outcome.output == "RET":
+            self.stop(f"点位 {running.position} 需重测 · {detail}", fault=True)
+            return
+
+        # Keep the committed result for reassertion if PLC changes state or a write times out.
+        results = {**self.batch.results, running.position: outcome.output}
+        self.batch = replace(self.batch, pending=None, results=results)
+        actual = self.io.read()
+        if is_requested is not None and not is_requested():
+            self.stop("已退出自动化 · 本次检测已保存", fault=False)
+            return
+        if actual.fault:
+            self.pause(actual.fault)
+            return
+        if not self.at_position(actual, running.position):
+            self.stop("检测结果已保存，PLC 点位状态已改变，请确认后恢复", fault=True)
+            return
+        self.io.write("spectrum_ok_word", self.mask)
+        if is_requested is not None and not is_requested():
+            self.stop("已退出自动化 · 本次检测已保存", fault=False)
+            return
+        self.command(PC_DONE)
+        self.done_at = running.position
+        self.note = f"点位 {running.position} 已完成，等待 PLC 确认"
+
+    def at_position(self, plc, position):
+        return (plc.ready and not (plc.complete or plc.fault) and
+                plc.tray == self.batch.tray and plc.position == position)

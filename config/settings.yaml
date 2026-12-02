@@ -1,0 +1,64 @@
+station:
+  station_id: "Motor-01"
+
+labjack_t7:
+  live_profile: legacy_usb
+  stream_receive_timeout_ms: 3000
+  scans_per_read: 20000
+  ain_negative_channel: 199
+  settling_us: 0
+  invalid_input_voltage_abs_max: 10.5
+  profiles:
+    legacy_usb:
+      connection_type: USB
+      identifier: ANY
+      ain_channel: 3
+      resolution_index: 0
+      calibration_file: calibration_legacy_usb.json
+    laser_ethernet:
+      connection_type: ETHERNET
+      identifier: "192.168.10.70"
+      ain_channel: 0
+      resolution_index: 1
+      calibration_file: calibration.json
+  ain_range_volts: 10.0                # +-10V 保证 100kSPS 建立时间
+  sample_rate_hz: 100000               # 100 kHz
+  capture_duration_sec: 3.0            # 正式采集 3.0 秒 (300,000 点)
+
+plc_fins:
+  host: "192.168.250.7"
+  port: 9600
+  source_network: 0
+  source_node: 10
+  source_unit: 0
+  destination_network: 0
+  destination_node: 7
+  destination_unit: 0
+  service_id: 1
+  timeout_sec: 1.0
+  poll_interval_ms: 100
+  heartbeat_interval_ms: 1000
+  heartbeat_timeout_sec: 3.0
+  auto_resume_stable_sec: 1.0
+  positions_per_tray: 10
+  addresses:
+    tray_id: {area: DM, address: 3008}
+    pc_command_word: {area: DM, address: 3500}
+    plc_status_word: {area: DM, address: 3501}
+    pc_heartbeat: {area: DM, address: 3503}
+    plc_heartbeat: {area: DM, address: 3504}
+    spectrum_ok_word: {area: DM, address: 3505}
+    current_position: {area: DM, address: 3508}
+
+algorithm_v34:
+  auto_insitu_retest_on_speckle: true  # [0.70<=Sev<1.05 且 FH>=26] 原位延时 0.2s 补采
+  auto_insitu_retest_on_warn090: true  # [0.90<=Sev<1.05] 临界灰区原位延时 0.2s 补采
+  auto_insitu_retest_on_optical: true  # 单次光路异常先原位延时 0.3s 复采，复采仍需重测时停住当前点位
+  station_fh_warn_median: 22.0         # 近 20 台滑动 FH 中位数超限亮黄灯提示调焦
+
+storage:
+  sqlite_path: "./data/live_records.db"
+  export_dir: "./exports"
+  auto_archive_raw: true             # 全量时域 NPZ 与 1 Hz 双网格频谱 CSV
+  raw_retention_days: 90
+  tray_mapping_db: ""                # 可选，指向旧工位的只读 traceability.db

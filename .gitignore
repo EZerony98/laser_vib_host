@@ -1,0 +1,15 @@
+.venv/
+.idea/
+.env
+__pycache__/
+.pytest_cache/
+data/
+exports/
+logs/
+dist/
+build/
+*.spec
+.DS_Store
+*.py[cod]
+.env.*
+/tests/fixtures/reports/

@@ -1,0 +1,227 @@
+import json
+import os
+from contextlib import closing
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+import sqlite3
+from tempfile import NamedTemporaryFile
+
+import numpy as np
+
+from src.algo.fft_asd import Calibration, Spectrum
+from src.algo.spectrum_csv import read_spectrum, write_spectrum_csv
+from src.daq.base_driver import Capture
+
+
+@dataclass(frozen=True)
+class RunIdentity:
+    model: str = ""
+    operator: str = ""
+    tray: str = ""
+    position: int | None = None
+    serial: str = ""
+    batch_id: int | None = None
+
+
+@dataclass(frozen=True)
+class TrayBatch:
+    id: int
+    tray: int
+    model: str
+    operator: str
+    started: str
+    pending: int | None
+    results: dict[int, str]
+
+    def skipped(self, limit, *, finished=False):
+        frontier = limit + 1 if finished else max(self.pending or 0, *self.results, 0)
+        return tuple(position for position in range(1, frontier) if position not in self.results)
+
+
+class Repository:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(self.connect()) as db, db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("""CREATE TABLE IF NOT EXISTS runs (
+                id INTEGER PRIMARY KEY, time TEXT NOT NULL, source TEXT NOT NULL,
+                output TEXT NOT NULL, attempts INTEGER NOT NULL, detail TEXT NOT NULL,
+                metrics TEXT NOT NULL, mode TEXT NOT NULL DEFAULT 'production')""")
+            columns = {column[1] for column in db.execute("PRAGMA table_info(runs)")}
+            for name, declaration in (
+                ("mode", "TEXT NOT NULL DEFAULT 'production'"),
+                ("model", "TEXT NOT NULL DEFAULT ''"), ("operator", "TEXT NOT NULL DEFAULT ''"),
+                ("tray", "TEXT NOT NULL DEFAULT ''"), ("position", "INTEGER"),
+                ("serial", "TEXT NOT NULL DEFAULT ''"), ("batch_id", "INTEGER"),
+                ("raw_saved", "INTEGER"), ("spectrum_saved", "INTEGER"),
+            ):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE runs ADD COLUMN {name} {declaration}")
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS tray_batches (
+                    id INTEGER PRIMARY KEY, tray INTEGER NOT NULL, model TEXT NOT NULL,
+                    operator TEXT NOT NULL, started TEXT NOT NULL, pending INTEGER,
+                    finished TEXT, disposition TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS one_open_batch_per_tray ON tray_batches(tray)
+                    WHERE finished IS NULL;
+                CREATE INDEX IF NOT EXISTS runs_by_batch ON runs(batch_id, id);
+                CREATE UNIQUE INDEX IF NOT EXISTS one_final_result_per_point ON runs(batch_id, position)
+                    WHERE batch_id IS NOT NULL AND output IN ('OK', 'NG');
+            """)
+
+    def connect(self):
+        return sqlite3.connect(self.path, timeout=0.5)
+
+    def raw_path(self, run_id):
+        return self.path.parent / "raw" / f"run_{run_id}.npz"
+
+    def spectrum_path(self, run_id):
+        return self.path.parent / "raw" / f"spectrum_run_{run_id}.csv"
+
+    def last_id(self):
+        with closing(self.connect()) as db:
+            return db.execute("SELECT coalesce(max(id), 0) FROM runs").fetchone()[0]
+
+    def open_batch(self, tray):
+        with closing(self.connect()) as db:
+            row = db.execute(
+                "SELECT id,tray,model,operator,started,pending FROM tray_batches WHERE tray=? AND finished IS NULL",
+                (tray,)).fetchone()
+            if row is None:
+                return None
+            results = dict(db.execute(
+                "SELECT position,output FROM runs WHERE batch_id=? AND output IN ('OK','NG')", (row[0],)))
+        return TrayBatch(*row, results)
+
+    def begin_batch(self, tray, model, operator):
+        batch = self.open_batch(tray)
+        if batch is not None:
+            if batch.model != model:
+                raise ValueError(f"托盘 {tray} 的断点属于型号 {batch.model}，请选择该型号或清空该托盘断点")
+            return batch
+        with closing(self.connect()) as db, db:
+            started = datetime.now().isoformat(timespec="seconds")
+            cursor = db.execute("INSERT INTO tray_batches(tray, model, operator, started) VALUES(?, ?, ?, ?)",
+                                (tray, model, operator, started))
+            return TrayBatch(cursor.lastrowid, tray, model, operator, started, None, {})
+
+    def begin_position(self, batch_id, position):
+        with closing(self.connect()) as db, db:
+            changed = db.execute(
+                "UPDATE tray_batches SET pending=? WHERE id=? AND finished IS NULL AND (pending IS NULL OR pending=?)",
+                (position, batch_id, position)).rowcount
+            if changed != 1:
+                raise ValueError("托盘断点已改变，无法开始采集")
+
+    def finish_batch(self, batch_id, when, *, discarded=False):
+        with closing(self.connect()) as db, db:
+            changed = db.execute(
+                """UPDATE tray_batches SET finished=?, disposition=? WHERE id=? AND finished IS NULL
+                   AND (? OR pending IS NULL)""",
+                (when, "discarded" if discarded else "completed", batch_id, discarded)).rowcount
+            if changed != 1:
+                raise ValueError("托盘仍有待测点位或断点已关闭")
+
+    def save(self, source, output, attempts, detail, metrics, capture=None, *,
+             archive_spectrum=None, mode="production", identity=RunIdentity()):
+        with closing(self.connect()) as db:
+            files = []
+            try:
+                if identity.batch_id is not None and output in ("OK", "NG"):
+                    changed = db.execute(
+                        "UPDATE tray_batches SET pending=NULL WHERE id=? AND pending=? AND finished IS NULL",
+                        (identity.batch_id, identity.position)).rowcount
+                    if changed != 1:
+                        raise ValueError("托盘断点已改变，拒绝保存点位判定")
+                cursor = db.execute(
+                    """INSERT INTO runs(time,source,output,attempts,detail,metrics,mode,
+                       model,operator,tray,position,serial,batch_id,raw_saved,spectrum_saved)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (datetime.now().isoformat(timespec="seconds"), source, output,
+                     attempts, detail, json.dumps(metrics, allow_nan=False), mode, identity.model,
+                     identity.operator, identity.tray, identity.position, identity.serial, identity.batch_id,
+                     capture is not None, archive_spectrum is not None))
+                if capture is not None:
+                    raw = self.raw_path(cursor.lastrowid)
+                    self.save_capture(raw, capture)
+                    files.append(raw)
+                if archive_spectrum is not None:
+                    path = self.spectrum_path(cursor.lastrowid)
+                    self.write_atomic(path, lambda stream: write_spectrum_csv(stream, archive_spectrum))
+                    files.append(path)
+                db.commit()
+                return cursor.lastrowid
+            except (OSError, ValueError, sqlite3.Error):
+                for path in files:
+                    path.unlink(missing_ok=True)
+                raise
+
+    @staticmethod
+    def write_atomic(path, write):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            try:
+                write(stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+                stream.close()
+                temp.replace(path)
+            finally:
+                stream.close()
+                temp.unlink(missing_ok=True)
+
+    @staticmethod
+    def save_capture(path, capture):
+        arrays = dict(asd_int=capture.spectrum.asd_int, asd_full=capture.spectrum.asd_full)
+        if capture.voltage is not None:
+            arrays["voltage"] = capture.voltage
+        if capture.calibration is not None:
+            arrays["calibration"] = json.dumps(asdict(capture.calibration))
+        Repository.write_atomic(path, lambda stream: np.savez_compressed(stream, **arrays))
+
+    def capture(self, item):
+        entry = self.raw_path(item["id"])
+        if item.get("raw_saved") == 0 or not entry.is_file():
+            spectrum = self.spectrum_path(item["id"])
+            if item.get("spectrum_saved") != 0 and spectrum.is_file():
+                return Capture(item["source"], read_spectrum(spectrum))
+            return None
+        with np.load(entry, allow_pickle=False) as raw:
+            spectrum = Spectrum(raw["asd_int"], raw["asd_full"])
+            calibration = Calibration(**json.loads(str(raw["calibration"]))) if "calibration" in raw else None
+            return Capture(item["source"], spectrum, raw["voltage"] if "voltage" in raw else None, calibration)
+
+    def purge_captures(self, days):
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
+        with closing(self.connect()) as db:
+            for run_id, in db.execute(
+                    """SELECT id FROM runs WHERE time < ? AND
+                       (batch_id IS NULL OR batch_id IN (SELECT id FROM tray_batches WHERE finished IS NOT NULL))""",
+                    (cutoff,)):
+                self.raw_path(run_id).unlink(missing_ok=True)
+                self.spectrum_path(run_id).unlink(missing_ok=True)
+
+    def rows(self, output="", limit=None, after="", before="", *, after_id=0, mode="", batch_id=None):
+        with closing(self.connect()) as db:
+            db.row_factory = sqlite3.Row
+            return [dict(row) for row in db.execute(
+                """SELECT * FROM runs WHERE (?='' OR output=?)
+                   AND time>=? AND (?='' OR time<?) AND id>? AND (?='' OR mode=?)
+                   AND (? IS NULL OR batch_id=?) ORDER BY id DESC LIMIT ?""",
+                (output, output, after, before, before, after_id, mode, mode, batch_id, batch_id,
+                 limit if limit is not None else -1))]
+
+    def shift_stats(self):
+        now = datetime.now()
+        start = now.replace(hour=8 if now.hour < 20 else 20, minute=0, second=0, microsecond=0)
+        if start > now:
+            start -= timedelta(hours=12)
+        with closing(self.connect()) as db:
+            return db.execute("""SELECT count(*), coalesce(sum(output='OK'),0),
+                coalesce(sum(output='NG'),0), coalesce(sum(output='OK' AND attempts=1),0),
+                coalesce(sum(output='RET'),0) FROM runs WHERE time>=? AND mode='production'""",
+                (start.isoformat(),)).fetchone()
