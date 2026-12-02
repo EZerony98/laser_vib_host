@@ -199,7 +199,7 @@ class Traceability:
         error = ""
         for candidate in self.repo.pending_mes(limit, run_id=run_id):
             with self.share_lock:
-                pending = self.repo.pending_mes(1, run_id=candidate["run_id"])
+                pending = self.repo.pending_mes(1, run_id=candidate["id"])
                 if not pending:
                     continue
                 row = pending[0]
@@ -207,9 +207,9 @@ class Traceability:
                     status = self.share_result(row)
                 except (OSError, ValueError, LookupError, sqlite3.Error) as exc:
                     error = str(exc)
-                    self.repo.mark_share_failed(row["run_id"], error)
+                    self.repo.mark_share_failed(row["id"], error)
                 else:
-                    self.repo.mark_mes_shared(row["run_id"], status)
+                    self.repo.mark_mes_shared(row["id"], status)
         return error
 
     def sync(self):
@@ -239,18 +239,17 @@ class Traceability:
         return sent, error
 
     def share_result(self, row):
-        run_id = row["run_id"]
         payload = json.loads(row["payload"])
         measurements = payload["measurements"]
         already_uploaded = row["status"] == "uploaded"
-        spectrum = self.repo.spectrum_path(run_id).resolve()
+        spectrum = self.repo.spectrum_path(row).resolve()
         if row["spectrum_saved"] and spectrum.is_file():
             measurements["raw_spectrum_path"] = str(spectrum)
         if (not already_uploaded and row["raw_saved"]
                 and self.config["mes"].get("raw_waveform_upload_path")):
-            capture = self.repo.capture({"id": run_id, "source": row["source"], "raw_saved": 1})
+            capture = self.repo.capture(row)
             if capture is not None and capture.voltage is not None:
-                path = self.repo.waveform_path(run_id).resolve()
+                path = self.repo.waveform_path(row["id"]).resolve()
                 self.repo.write_atomic(path, lambda stream: self.write_waveform(stream, capture))
                 measurements["raw_waveform_path"] = str(path)
         try:

@@ -1,6 +1,9 @@
 import csv
+from io import TextIOWrapper
 import json
 from pathlib import Path
+
+import numpy as np
 
 from src.algo.fft_asd import BINS, SAMPLE_RATE
 
@@ -11,6 +14,15 @@ METRICS = ("RMS", "Vpp", "时域单位", "Sev_34", "F1X", "FM", "FH", "FU", "A30
 def write_records(path, rows, *, summary=()):
     with Path(path).open("w", newline="", encoding="utf-8-sig") as stream:
         write_record_rows(stream, rows, summary=summary)
+
+
+def write_record_csv(stream, rows, *, summary=()):
+    wrapper = TextIOWrapper(stream, encoding="utf-8-sig", newline="")
+    try:
+        write_record_rows(wrapper, rows, summary=summary)
+        wrapper.flush()
+    finally:
+        wrapper.detach()
 
 
 def write_record_rows(stream, rows, *, summary=()):
@@ -27,6 +39,11 @@ def write_record_rows(stream, rows, *, summary=()):
                          row["tray"], row["position"], row["serial"], mode,
                          *(row[key] for key in ("output", "attempts", "detail")),
                          *(metrics.get(key, "") for key in METRICS), row["source"]])
+
+
+def write_waveform_csv(stream, voltage):
+    data = np.column_stack((np.arange(len(voltage)) / SAMPLE_RATE, voltage))
+    np.savetxt(stream, data, fmt=("%.5f", "%.17g"), delimiter=",", header="time_s,volts", comments="")
 
 
 def write_snapshot(path, capture):

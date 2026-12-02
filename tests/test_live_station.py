@@ -5,6 +5,7 @@ import os
 import socket
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from threading import Event, Thread
 from time import monotonic
 
@@ -269,16 +270,19 @@ class FinsAutomationTest(unittest.TestCase):
         self.assertEqual(self.repo.rows(), [])
 
     def test_archive_failure_never_asserts_done(self):
+        self.setup = AutoSetup("C68", "张工", True)
         self.step()
-        def failing_save(*args, **kwargs):
-            raise OSError("磁盘已满")
-        self.records.save = failing_save
-        self.jobs[-1].set_result(Outcome("OK", 1))
-        self.step(time=3)
+        spectrum = read_spectrum(materialize(self.repo.path.parent, "clean"))
+        capture = Capture("AIN3", spectrum, np.zeros(300_000))
+        self.jobs[-1].set_result(Outcome("OK", 1, capture))
+        with patch("src.storage.sqlite_repo.write_spectrum_csv", side_effect=OSError("磁盘已满")):
+            self.step(time=3)
         self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
         self.assertNotIn(("pc_command_word", PC_DONE), self.writes)
         self.assertEqual(self.repo.open_batch(101).pending, 1)
         self.assertIn("磁盘已满", self.auto.note)
+        self.assertEqual(self.repo.rows(), [])
+        self.assertEqual(list(self.repo.sn_dir.rglob("*.csv")), [])
 
 
 class FinsTransportTest(unittest.TestCase):
@@ -388,7 +392,8 @@ class LiveWindowTest(unittest.TestCase):
                 self.assertEqual(traffic[index + 1], (3500, PC_DONE))
                 saved = window.repo.capture(rows[0])
                 self.assertEqual(saved.voltage.shape, (300_000,))
-                self.assertTrue(window.repo.spectrum_path(rows[0]["id"]).is_file())
+                self.assertTrue(window.repo.spectrum_path(rows[0]).name.startswith("无SN_"))
+                self.assertTrue(window.repo.spectrum_path(rows[0]).is_file())
                 self.assertTrue(window.archive_spectrum.isChecked())
                 chart_height, records_height = window.splitter.sizes()
                 self.assertGreaterEqual(chart_height / (chart_height + records_height), 0.48)
@@ -490,6 +495,11 @@ class LiveWindowTest(unittest.TestCase):
                 self.assertEqual(len(rows), 2)
                 self.assertEqual([(row["mode"], row["tray"], row["serial"]) for row in rows],
                                  [("manual", "T-2", "S-1")] * 2)
+                expected = {f"{row['file_prefix']}_{part}.csv" for row in rows
+                            for part in ("测试数据", "原始时域", "原始FFT")}
+                self.assertEqual(len(expected), 6)
+                self.assertEqual({path.relative_to(window.repo.sn_dir).as_posix()
+                                  for path in window.repo.sn_dir.rglob("S-1_*.csv")}, expected)
                 self.assertEqual(window.repo.shift_stats()[0], 0)
                 self.assertTrue(all(address == 3503 for address in commands))
             finally:

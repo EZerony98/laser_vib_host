@@ -118,8 +118,8 @@ class MainWindow(QMainWindow):
         self.archive_spectrum = QCheckBox("自动保存原始时域 / FFT")
         self.archive_spectrum.setChecked(bool(preferences.get("archive", storage["auto_archive_raw"])))
         self.archive_spectrum.setToolTip(
-            f"每条完整采集保存 100 kSPS 时域电压和频谱 NPZ，并另存 FFT CSV。\n"
-            f"保存目录 {self.repo.path.parent / 'raw'}")
+            "每条检测自动保存测试数据 CSV。勾选后，每次完整采集另存 300,000 点原始时域和 FFT CSV。\n"
+            f"文件名以产品 SN 开头，保存目录 {self.repo.sn_dir}")
         self.archive_spectrum.toggled.connect(self.save_preferences)
         files.addWidget(self.archive_spectrum)
         files.addStretch()
@@ -335,6 +335,7 @@ class MainWindow(QMainWindow):
             self, "操作帮助",
             "手动采集使用 T7 连续读取，每 3 秒生成一条完整记录。\n"
             "进入自动化后，由 PLC 到位信号启动检测，整托完成后自动保存 CSV。\n"
+            "每次测试的数据按 SN 自动保存，勾选自动保存后另存原始时域和 FFT。\n"
             "V3.4 在临界预警、高散斑或光路异常时按条件原位补采。界面显示最终判定和采集次数。\n"
             "双击记录可查看已保存的波形和频谱。")
 

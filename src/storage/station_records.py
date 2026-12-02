@@ -1,7 +1,6 @@
 from contextlib import closing
 from dataclasses import replace
 from datetime import datetime
-from io import TextIOWrapper
 from pathlib import Path
 import logging
 import re
@@ -11,7 +10,7 @@ import numpy as np
 
 from src.daq.base_driver import ac_signal
 from src.plc.decisions import REASONS
-from .csv_exporter import write_record_rows
+from .csv_exporter import write_record_csv
 from .traceability import result_payload
 from .tray_mapping import ProductMappingNotFoundError
 
@@ -90,7 +89,6 @@ class StationRecords:
                 LOGGER.warning("MES未入队：托盘 %s 点位 %s 未匹配有效产品绑定", identity.tray, identity.position)
         run_id = self.repo.save(
             source, outcome.output, outcome.attempts, detail, metrics, capture if archive else None,
-            archive_spectrum=capture.spectrum if archive and capture is not None else None,
             mode=mode, identity=identity, mapping_cycle=product["tray_cycle_id"] if product else None,
             mes_payload=mes_payload,
         )
@@ -119,15 +117,7 @@ class StationRecords:
         )
         rows = self.repo.rows(batch_id=batch.id)
 
-        def write(stream):
-            wrapper = TextIOWrapper(stream, encoding="utf-8-sig", newline="")
-            try:
-                # The last step in the CSV preserves chronological order across retries.
-                write_record_rows(wrapper, reversed(rows), summary=summary)
-                wrapper.flush()
-            finally:
-                wrapper.detach()
-
-        self.repo.write_atomic(path, write)
+        # The last step in the CSV preserves chronological order across retries.
+        self.repo.write_atomic(path, lambda stream: write_record_csv(stream, reversed(rows), summary=summary))
         self.repo.finish_batch(batch.id, finished)
         return path

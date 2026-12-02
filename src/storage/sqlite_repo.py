@@ -4,6 +4,7 @@ from contextlib import closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+import re
 import sqlite3
 from tempfile import NamedTemporaryFile
 
@@ -12,6 +13,14 @@ import numpy as np
 from src.algo.fft_asd import Calibration, Spectrum
 from src.algo.spectrum_csv import read_spectrum, write_spectrum_csv
 from src.daq.base_driver import Capture
+from .csv_exporter import write_record_csv, write_waveform_csv
+
+
+def file_prefix(serial, now, run_id):
+    serial = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", serial)[:80].strip(" .") or "无SN"
+    if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9¹²³]", serial.split(".", 1)[0].rstrip(), re.IGNORECASE):
+        serial = f"_{serial}"
+    return f"{now:%Y-%m-%d}/{serial}_{now:%Y%m%d-%H%M%S}_{run_id}"
 
 
 @dataclass(frozen=True)
@@ -42,6 +51,7 @@ class TrayBatch:
 class Repository:
     def __init__(self, path):
         self.path = Path(path)
+        self.sn_dir = self.path.parent / "by_sn"
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with closing(self.connect()) as db, db:
             db.execute("PRAGMA journal_mode=WAL")
@@ -56,6 +66,7 @@ class Repository:
                 ("tray", "TEXT NOT NULL DEFAULT ''"), ("position", "INTEGER"),
                 ("serial", "TEXT NOT NULL DEFAULT ''"), ("batch_id", "INTEGER"),
                 ("raw_saved", "INTEGER"), ("spectrum_saved", "INTEGER"),
+                ("file_prefix", "TEXT"), ("raw_calibration", "TEXT"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {name} {declaration}")
@@ -95,8 +106,13 @@ class Repository:
     def raw_path(self, run_id):
         return self.path.parent / "raw" / f"run_{run_id}.npz"
 
-    def spectrum_path(self, run_id):
-        return self.path.parent / "raw" / f"spectrum_run_{run_id}.csv"
+    def archive_path(self, prefix, kind):
+        return self.sn_dir / f"{prefix}_{kind}.csv"
+
+    def spectrum_path(self, item):
+        if item.get("file_prefix"):
+            return self.archive_path(item["file_prefix"], "原始FFT")
+        return self.path.parent / "raw" / f"spectrum_run_{item['id']}.csv"
 
     def waveform_path(self, run_id):
         return self.path.parent / "raw" / f"waveform_run_{run_id}.csv"
@@ -149,7 +165,8 @@ class Repository:
         with closing(self.connect()) as db:
             db.row_factory = sqlite3.Row
             return [dict(row) for row in db.execute("""
-                SELECT o.run_id, o.record_id, o.payload, o.status, r.raw_saved, r.spectrum_saved, r.source
+                SELECT r.id, o.record_id, o.payload, o.status, r.raw_saved, r.spectrum_saved,
+                       r.source, r.file_prefix, r.raw_calibration
                 FROM mes_outbox o JOIN runs r ON r.id=o.run_id
                 WHERE o.shared_at IS NULL AND (? IS NULL OR o.run_id=?)
                 ORDER BY o.attempts, o.run_id LIMIT ?
@@ -194,9 +211,9 @@ class Repository:
                 raise ValueError("托盘仍有待测点位或断点已关闭")
 
     def save(self, source, output, attempts, detail, metrics, capture=None, *,
-             archive_spectrum=None, mode="production", identity=RunIdentity(),
-             mapping_cycle=None, mes_payload=None):
+             mode="production", identity=RunIdentity(), mapping_cycle=None, mes_payload=None):
         with closing(self.connect()) as db:
+            db.row_factory = sqlite3.Row
             files = []
             try:
                 if identity.batch_id is not None and mapping_cycle is not None:
@@ -211,31 +228,42 @@ class Repository:
                         (identity.batch_id, identity.position)).rowcount
                     if changed != 1:
                         raise ValueError("托盘断点已改变，拒绝保存点位判定")
+                now = datetime.now()
+                voltage = capture.voltage if capture is not None else None
+                calibration = (json.dumps(asdict(capture.calibration))
+                               if voltage is not None and capture.calibration is not None else None)
                 cursor = db.execute(
                     """INSERT INTO runs(time,source,output,attempts,detail,metrics,mode,
-                       model,operator,tray,position,serial,batch_id,raw_saved,spectrum_saved)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (datetime.now().isoformat(timespec="seconds"), source, output,
+                       model,operator,tray,position,serial,batch_id,raw_saved,spectrum_saved,raw_calibration)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (now.isoformat(timespec="seconds"), source, output,
                      attempts, detail, json.dumps(metrics, allow_nan=False), mode, identity.model,
                      identity.operator, identity.tray, identity.position, identity.serial, identity.batch_id,
-                     capture is not None, archive_spectrum is not None))
+                     voltage is not None, capture is not None, calibration))
+                run_id = cursor.lastrowid
+                prefix = file_prefix(identity.serial, now, run_id)
+                db.execute("UPDATE runs SET file_prefix=? WHERE id=?", (prefix, run_id))
+                row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+                report = self.archive_path(prefix, "测试数据")
+                self.write_atomic(report, lambda stream: write_record_csv(stream, (row,)))
+                files.append(report)
+                if voltage is not None:
+                    path = self.archive_path(prefix, "原始时域")
+                    self.write_atomic(path, lambda stream: write_waveform_csv(stream, voltage))
+                    files.append(path)
                 if capture is not None:
-                    raw = self.raw_path(cursor.lastrowid)
-                    self.save_capture(raw, capture)
-                    files.append(raw)
-                if archive_spectrum is not None:
-                    path = self.spectrum_path(cursor.lastrowid)
-                    self.write_atomic(path, lambda stream: write_spectrum_csv(stream, archive_spectrum))
+                    path = self.archive_path(prefix, "原始FFT")
+                    self.write_atomic(path, lambda stream: write_spectrum_csv(stream, capture.spectrum))
                     files.append(path)
                 if mes_payload is not None:
                     db.execute("""INSERT INTO mes_outbox(run_id,record_id,payload) VALUES(?,?,?)
                                    ON CONFLICT(record_id) DO UPDATE SET run_id=excluded.run_id,
                                    payload=excluded.payload,status='pending',shared_at=NULL,uploaded_at=NULL,
                                    last_error=NULL,attempts=0""",
-                               (cursor.lastrowid, mes_payload["record_id"],
+                               (run_id, mes_payload["record_id"],
                                 json.dumps(mes_payload, ensure_ascii=False, allow_nan=False)))
                 db.commit()
-                return cursor.lastrowid
+                return run_id
             except (OSError, ValueError, sqlite3.Error):
                 for path in files:
                     path.unlink(missing_ok=True)
@@ -256,39 +284,43 @@ class Repository:
                 stream.close()
                 temp.unlink(missing_ok=True)
 
-    @staticmethod
-    def save_capture(path, capture):
-        arrays = dict(asd_int=capture.spectrum.asd_int, asd_full=capture.spectrum.asd_full)
-        if capture.voltage is not None:
-            arrays["voltage"] = capture.voltage
-        if capture.calibration is not None:
-            arrays["calibration"] = json.dumps(asdict(capture.calibration))
-        Repository.write_atomic(path, lambda stream: np.savez_compressed(stream, **arrays))
-
     def capture(self, item):
-        entry = self.raw_path(item["id"])
-        if item.get("raw_saved") == 0 or not entry.is_file():
-            spectrum = self.spectrum_path(item["id"])
-            if item.get("spectrum_saved") != 0 and spectrum.is_file():
-                return Capture(item["source"], read_spectrum(spectrum))
+        prefix = item.get("file_prefix")
+        if not prefix and item.get("raw_saved") != 0:
+            entry = self.raw_path(item["id"])
+            if entry.is_file():
+                with np.load(entry, allow_pickle=False) as raw:
+                    spectrum = Spectrum(raw["asd_int"], raw["asd_full"])
+                    calibration = Calibration(**json.loads(str(raw["calibration"]))) if "calibration" in raw else None
+                    return Capture(item["source"], spectrum, raw["voltage"] if "voltage" in raw else None, calibration)
+        spectrum_path = self.spectrum_path(item)
+        if item.get("spectrum_saved") == 0 or not spectrum_path.is_file():
             return None
-        with np.load(entry, allow_pickle=False) as raw:
-            spectrum = Spectrum(raw["asd_int"], raw["asd_full"])
-            calibration = Calibration(**json.loads(str(raw["calibration"]))) if "calibration" in raw else None
-            return Capture(item["source"], spectrum, raw["voltage"] if "voltage" in raw else None, calibration)
+        spectrum = read_spectrum(spectrum_path)
+        if prefix and item.get("raw_saved"):
+            waveform = self.archive_path(prefix, "原始时域")
+            if waveform.is_file():
+                voltage = np.loadtxt(waveform, delimiter=",", skiprows=1, usecols=1, ndmin=1)
+                settings = item.get("raw_calibration")
+                calibration = Calibration(**json.loads(settings)) if settings else None
+                return Capture(item["source"], spectrum, voltage, calibration)
+        return Capture(item["source"], spectrum)
 
     def purge_captures(self, days):
         cutoff = (datetime.now() - timedelta(days=days)).isoformat(timespec="seconds")
         with closing(self.connect()) as db:
-            for run_id, in db.execute(
-                    """SELECT id FROM runs WHERE time < ? AND
+            db.row_factory = sqlite3.Row
+            for row in db.execute(
+                    """SELECT id,file_prefix FROM runs WHERE time < ? AND
                        (batch_id IS NULL OR batch_id IN (SELECT id FROM tray_batches WHERE finished IS NOT NULL))
                        AND NOT EXISTS (SELECT 1 FROM mes_outbox m WHERE m.run_id=runs.id
                                        AND (m.status!='uploaded' OR m.shared_at IS NULL))""",
                     (cutoff,)):
-                self.raw_path(run_id).unlink(missing_ok=True)
-                self.spectrum_path(run_id).unlink(missing_ok=True)
-                self.waveform_path(run_id).unlink(missing_ok=True)
+                item = dict(row)
+                prefix, run_id = item["file_prefix"], item["id"]
+                waveform = self.archive_path(prefix, "原始时域") if prefix else self.raw_path(run_id)
+                for path in (waveform, self.spectrum_path(item), self.waveform_path(run_id)):
+                    path.unlink(missing_ok=True)
 
     def rows(self, output="", limit=None, after="", before="", *, after_id=0, mode="", batch_id=None):
         with closing(self.connect()) as db:

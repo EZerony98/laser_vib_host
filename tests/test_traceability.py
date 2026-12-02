@@ -1,4 +1,6 @@
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+import csv
+from dataclasses import asdict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -11,7 +13,7 @@ from urllib.request import Request, urlopen
 
 import numpy as np
 
-from src.algo.fft_asd import BINS, Spectrum
+from src.algo.fft_asd import BINS, SAMPLES, Calibration, Spectrum
 from src.algo.v34_engine import evaluate
 from src.daq.base_driver import Capture
 from src.plc.fins_automation import Outcome
@@ -111,6 +113,7 @@ class TraceabilityTest(unittest.TestCase):
     def test_upload_retry_persists_and_ret_never_enters_mes(self):
         with fake_mes() as (url, state, traffic):
             service, records = self.services(url)
+            service.config["mes"]["raw_waveform_upload_path"] = "/api/test-records/{record_id}/raw-waveform"
             service.mapping.save_mapping_batch(mapping("A", "2026-12-02T12:00:00+08:00"))
             batch = self.repo.begin_batch(25, "C68", "Tester")
             self.repo.begin_position(batch.id, 1)
@@ -118,22 +121,45 @@ class TraceabilityTest(unittest.TestCase):
             records.save(identity, Outcome("RET", 2), archive=False)
             self.assertEqual(self.repo.pending_mes_count(), 0)
             self.assertEqual(self.repo.open_batch(25).pending, 1)
+            self.assertEqual([p.name.rsplit("_", 1)[1] for p in self.repo.sn_dir.rglob("*.csv")], ["测试数据.csv"])
             bins = np.full(BINS, 2, dtype=np.float32)
             bins[300] = 90
             spectrum = Spectrum(bins, bins.copy())
-            capture = Capture("AIN3", spectrum)
+            voltage = np.random.default_rng(34).normal(scale=0.001, size=SAMPLES)
+            capture = Capture("AIN3", spectrum, voltage, Calibration(calibration_gain=1.1))
             result = evaluate(spectrum)
             records.save(identity, Outcome("OK", 1, capture, result), archive=True)
-            self.assertEqual(self.repo.rows()[0]["serial"], "A-SN1")
+            row = self.repo.rows()[0]
+            self.assertEqual(row["serial"], "A-SN1")
+            report = self.repo.archive_path(row["file_prefix"], "测试数据")
+            with report.open(encoding="utf-8-sig", newline="") as stream:
+                saved, = csv.DictReader(stream)
+                self.assertEqual((saved["产品SN"], saved["判定"]), ("A-SN1", "OK"))
+            waveform = self.repo.archive_path(row["file_prefix"], "原始时域")
+            with waveform.open(encoding="ascii") as stream:
+                self.assertEqual(stream.readline().strip(), "time_s,volts")
+                first_time, first_voltage = stream.readline().split(",")
+                self.assertEqual((float(first_time), float(first_voltage)), (0.0, voltage[0]))
+            replay = self.repo.capture(row)
+            np.testing.assert_array_equal(replay.voltage, voltage)
+            np.testing.assert_array_equal(replay.spectrum.asd_full, spectrum.asd_full)
+            self.assertEqual(replay.calibration, capture.calibration)
             before = service.mapping.pending_uploads(10)
             self.assertEqual(len(before), 1)
+            attachments = before[0]["payload"]["measurements"]
+            fft = Path(attachments["raw_spectrum_path"])
+            self.assertEqual(fft, self.repo.spectrum_path(row).resolve())
+            self.assertTrue(fft.name.startswith("A-SN1_"))
+            mes_waveform = Path(attachments["raw_waveform_path"])
+            with mes_waveform.open(encoding="utf-8-sig") as stream:
+                self.assertEqual(len(stream.readlines()), 301)
             self.assertEqual(service.sync()[0], 0)
             self.assertEqual(service.mapping.pending_upload_count(), 1)
             self.repo.finish_batch(batch.id, datetime.now().isoformat())
             with self.repo.connect() as db:
                 db.execute("UPDATE runs SET time='2000-01-01T00:00:00'")
             self.repo.purge_captures(0)
-            self.assertTrue(Path(before[0]["payload"]["measurements"]["raw_spectrum_path"]).is_file())
+            self.assertTrue(fft.is_file() and waveform.is_file() and mes_waveform.is_file())
             service, _ = self.services(url)  # Reopen against the same durable outbox.
             state["down"] = False
             self.assertEqual(service.sync(), (1, ""))
@@ -145,7 +171,26 @@ class TraceabilityTest(unittest.TestCase):
             self.assertTrue(all(row[1] == "Bearer mes-fixture" for row in uploaded))
             self.assertEqual({row[2]["entity_id"] for row in uploaded}, {before[0]["entity_id"]})
             self.assertEqual(uploaded[-1][2]["payload"]["product_sn"], "A-SN1")
-            self.assertIn("raw-spectrum", traffic[-1][0])
+            self.assertIn("raw-spectrum", traffic[-2][0])
+            self.assertIn("raw-waveform", traffic[-1][0])
+            self.repo.purge_captures(0)
+            self.assertTrue(report.is_file())
+            self.assertFalse(any(path.exists() for path in (fft, waveform, mes_waveform)))
+
+    def test_legacy_raw_npz_still_replays(self):
+        spectrum = np.full(BINS, 2, dtype=np.float32)
+        voltage = np.linspace(-1, 1, SAMPLES)
+        calibration = Calibration(calibration_gain=1.5)
+        with closing(self.repo.connect()) as db, db:
+            db.execute("""INSERT INTO runs(time,source,output,attempts,detail,metrics,serial,raw_saved)
+                          VALUES('2026-12-02T12:00:00','AIN3','OK',1,'','{}','old-SN',1)""")
+        path = self.repo.raw_path(1)
+        path.parent.mkdir()
+        np.savez_compressed(path, asd_int=spectrum, asd_full=spectrum, voltage=voltage,
+                            calibration=json.dumps(asdict(calibration)))
+        replay = self.repo.capture(self.repo.rows()[0])
+        np.testing.assert_array_equal(replay.voltage, voltage)
+        self.assertEqual(replay.calibration, calibration)
 
     def test_legacy_and_new_host_share_pending_uploads_both_directions(self):
         import importlib.util
