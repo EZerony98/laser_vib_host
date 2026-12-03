@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QInputDialog, 
 
 from src.algo.fft_asd import Calibration
 from src.algo.nmb1140_fault import Baseline
-from src.algo.spectrum_csv import write_spectrum_csv
+from src.algo.spectrum_csv import write_compact_spectrum_csv, write_spectrum_csv
 from src.algo.v34_engine import evaluate
 from src.daq.t7_driver import device_settings
 from src.plc.fins_automation import AutoSetup
@@ -42,7 +42,6 @@ class MainWindow(QMainWindow):
         baseline = Baseline.load(self.root / "config/nmb1140_baseline.json")
         storage = config["storage"]
         self.repo = Repository(database or self.root / storage["sqlite_path"])
-        self.repo.purge_captures(storage["raw_retention_days"])
         self.traceability = (Traceability(self.repo, traceability_config, self.traceability_status.emit)
                              if traceability_config is not None else None)
         self.records = StationRecords(self.repo, self.root, storage, self.traceability)
@@ -118,7 +117,7 @@ class MainWindow(QMainWindow):
         self.archive_spectrum = QCheckBox("自动保存原始时域 / FFT")
         self.archive_spectrum.setChecked(bool(preferences.get("archive", storage["auto_archive_raw"])))
         self.archive_spectrum.setToolTip(
-            "每条检测自动保存测试数据 CSV。勾选后，每次完整采集另存 300,000 点原始时域和 FFT CSV。\n"
+            "勾选后长期保存时域和 FFT CSV。时域每 10 ms 取一点，FFT 保存 1 Hz 单列 ASD。\n"
             f"文件名以产品 SN 开头，保存目录 {self.repo.sn_dir}")
         self.archive_spectrum.toggled.connect(self.save_preferences)
         files.addWidget(self.archive_spectrum)
@@ -335,7 +334,7 @@ class MainWindow(QMainWindow):
             self, "操作帮助",
             "手动采集使用 T7 连续读取，每 3 秒生成一条完整记录。\n"
             "进入自动化后，由 PLC 到位信号启动检测，整托完成后自动保存 CSV。\n"
-            "每次测试的数据按 SN 自动保存，勾选自动保存后另存原始时域和 FFT。\n"
+            "每次测试的数据按 SN 自动保存，勾选后长期保存精简时域和 FFT。\n"
             "V3.4 在临界预警、高散斑或光路异常时按条件原位补采。界面显示最终判定和采集次数。\n"
             "双击记录可查看已保存的波形和频谱。")
 
@@ -563,7 +562,8 @@ class MainWindow(QMainWindow):
             if capture is None:
                 self.statusBar().showMessage("这条记录没有保存原始数据", 5000)
                 return
-            self.eng.update_capture(capture, evaluate(capture.spectrum))
+            result = None if capture.compact_spectrum else evaluate(capture.spectrum)
+            self.eng.update_capture(capture, result, saved_metrics=json.loads(row["metrics"]))
             self.update_controls()
             self.statusBar().showMessage(f"历史记录 · {row['source']}", 5000)
         except (OSError, ValueError, KeyError) as exc:
@@ -618,7 +618,8 @@ class MainWindow(QMainWindow):
     def export_spectrum(self):
         if self.eng.last is not None:
             capture, _ = self.eng.last
-            self.save_csv("导出原始频谱", "spectrum.csv", lambda path: write_spectrum_csv(path, capture.spectrum))
+            write = write_compact_spectrum_csv if capture.compact_spectrum else write_spectrum_csv
+            self.save_csv("导出原始频谱", "spectrum.csv", lambda path: write(path, capture.spectrum))
 
     def export_history(self):
         path, _ = QFileDialog.getSaveFileName(self, "导出历史记录", "V3.4_FINS.xlsx", "Excel (*.xlsx)")

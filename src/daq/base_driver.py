@@ -14,8 +14,18 @@ def ac_signal(voltage, calibration):
 
 
 @dataclass(frozen=True)
+class ArchivedWaveform:
+    time: np.ndarray
+    raw: np.ndarray
+    analysis: np.ndarray
+    unit: str
+
+
+@dataclass(frozen=True)
 class Capture:
     source: str
     spectrum: Spectrum
     voltage: np.ndarray | None = None
     calibration: Calibration | None = None
+    archived_waveform: ArchivedWaveform | None = None
+    compact_spectrum: bool = False

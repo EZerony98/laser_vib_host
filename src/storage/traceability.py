@@ -1,11 +1,9 @@
 """Run-in mapping reception and independent MES delivery for the spectrum station."""
-import csv
 import json
 import logging
 import os
 import sqlite3
 from datetime import datetime
-from io import TextIOWrapper
 from pathlib import Path
 from threading import Event, Lock, Thread
 from uuid import NAMESPACE_URL, uuid5
@@ -13,7 +11,7 @@ from uuid import NAMESPACE_URL, uuid5
 import numpy as np
 
 from src.algo.fft_asd import SAMPLE_RATE
-from src.daq.base_driver import ac_signal
+from .csv_exporter import WAVEFORM_INTERVAL_SECONDS, write_waveform_csv
 from .mes_client import MesSyncClient
 from .tray_mapping import ProductMappingNotFoundError, TraceabilityStore
 from .tray_mapping_api import TrayMappingApiServer
@@ -247,10 +245,16 @@ class Traceability:
             measurements["raw_spectrum_path"] = str(spectrum)
         if (not already_uploaded and row["raw_saved"]
                 and self.config["mes"].get("raw_waveform_upload_path")):
-            capture = self.repo.capture(row)
-            if capture is not None and capture.voltage is not None:
+            if row["compact_archive"]:
+                path = self.repo.archived_waveform_path(row).resolve()
+            else:
                 path = self.repo.waveform_path(row["id"]).resolve()
-                self.repo.write_atomic(path, lambda stream: self.write_waveform(stream, capture))
+                if not path.is_file():
+                    capture = self.repo.capture(row)
+                    if capture is not None and capture.voltage is not None:
+                        interval = float(self.config.get("waveform_interval_sec", WAVEFORM_INTERVAL_SECONDS))
+                        self.repo.write_atomic(path, lambda stream: write_waveform_csv(stream, capture, interval))
+            if path.is_file():
                 measurements["raw_waveform_path"] = str(path)
         try:
             return self.mapping.share_spectrum_result(payload, uploaded=already_uploaded)
@@ -264,19 +268,3 @@ class Traceability:
                 raise
             self.mapping.save_mapping_batch(old_cycle)
             return self.mapping.share_spectrum_result(payload, uploaded=already_uploaded)
-
-    def write_waveform(self, stream, capture):
-        interval = float(self.config.get("waveform_interval_sec", 0.01))
-        stride = max(1, round(interval * SAMPLE_RATE))
-        ac, unit = ac_signal(capture.voltage, capture.calibration)
-        original = ac + (capture.voltage.mean() * capture.calibration.scale()
-                         if capture.calibration is not None else capture.voltage.mean())
-        wrapper = TextIOWrapper(stream, encoding="utf-8-sig", newline="")
-        try:
-            writer = csv.writer(wrapper)
-            writer.writerow(("time_s", f"value_raw_{unit}", f"value_analysis_{unit}"))
-            writer.writerows((i / SAMPLE_RATE, f"{original[i]:.10g}", f"{ac[i]:.10g}")
-                             for i in range(0, len(ac), stride))
-            wrapper.flush()
-        finally:
-            wrapper.detach()

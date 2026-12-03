@@ -1,4 +1,5 @@
 from concurrent.futures import Future
+import json
 from tempfile import TemporaryDirectory
 from pathlib import Path
 import os
@@ -275,7 +276,7 @@ class FinsAutomationTest(unittest.TestCase):
         spectrum = read_spectrum(materialize(self.repo.path.parent, "clean"))
         capture = Capture("AIN3", spectrum, np.zeros(300_000))
         self.jobs[-1].set_result(Outcome("OK", 1, capture))
-        with patch("src.storage.sqlite_repo.write_spectrum_csv", side_effect=OSError("磁盘已满")):
+        with patch("src.storage.sqlite_repo.write_compact_spectrum_csv", side_effect=OSError("磁盘已满")):
             self.step(time=3)
         self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
         self.assertNotIn(("pc_command_word", PC_DONE), self.writes)
@@ -391,7 +392,9 @@ class LiveWindowTest(unittest.TestCase):
                 index = traffic.index((3505, 1 << 4))
                 self.assertEqual(traffic[index + 1], (3500, PC_DONE))
                 saved = window.repo.capture(rows[0])
-                self.assertEqual(saved.voltage.shape, (300_000,))
+                self.assertEqual(saved.archived_waveform.time.shape, (300,))
+                self.assertEqual(window.eng.last[0].voltage.shape, (300_000,))
+                self.assertEqual(window.eng.last[0].calibration.scale(), 83018)
                 self.assertTrue(window.repo.spectrum_path(rows[0]).name.startswith("无SN_"))
                 self.assertTrue(window.repo.spectrum_path(rows[0]).is_file())
                 self.assertTrue(window.archive_spectrum.isChecked())
@@ -400,7 +403,11 @@ class LiveWindowTest(unittest.TestCase):
                 self.assertGreater(records_height / (chart_height + records_height), 0.4)
                 self.assertTrue(window.eng.fft.isVisible())
                 self.assertTrue(window.prod.log.isVisible())
-                self.assertEqual(window.repo.capture(rows[0]).calibration.scale(), 83018)
+                window.playback(rows[0])
+                self.assertEqual(window.eng.wave.listDataItems()[0].xData.size, 300)
+                self.assertIn("10 ms / 点", window.eng.stats.text())
+                self.assertFalse(window.eng.zoom.isEnabled())
+                self.assertEqual(window.eng.capture_metrics["Sev_34"], json.loads(rows[0]["metrics"])["Sev_34"])
             finally:
                 window.close()
                 self.assertTrue(window.live.wait(4000))

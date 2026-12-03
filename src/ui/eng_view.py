@@ -23,6 +23,7 @@ class EngineeringView(QWidget):
         super().__init__()
         self.baseline = baseline
         self.last = None
+        self.capture_metrics = {}
         self.comparison = None
         self.reset_frequency_range = True
         layout = QHBoxLayout(self)
@@ -207,6 +208,16 @@ class EngineeringView(QWidget):
         self.zoom.setText("全长 3 秒" if focused else "局部 25 ms")
         self.wave.setXRange(0, 0.025 if focused else 3, padding=0)
         self.wave.clear()
+        archived = self.last[0].archived_waveform if self.last is not None else None
+        if archived is not None:
+            self.wave.setLabel("left", "振动", units=archived.unit)
+            self.wave.plot(archived.time, archived.analysis, pen="#38bdf8")
+            rms, vpp = (self.capture_metrics.get(key) for key in ("RMS", "Vpp"))
+            stats = "历史时域 · 10 ms / 点"
+            if rms is not None and vpp is not None:
+                stats += f" · 实测 RMS {rms:.2f} {archived.unit} · 峰峰值 {vpp:.2f} {archived.unit}"
+            self.stats.setText(stats)
+            return
         if not self.last or self.last[0].voltage is None:
             self.stats.setText("当前记录无时域数据" if self.last else "等待采集")
             return
@@ -233,20 +244,32 @@ class EngineeringView(QWidget):
         self.stats.setText(f"实时 RMS {preview.rms:.2f} {preview.unit}  ·  "
                            f"峰峰值 {preview.vpp:.2f} {preview.unit}")
 
-    def update_capture(self, capture, result):
+    def update_capture(self, capture, result, *, saved_metrics=None):
         self.last = capture, result
+        self.capture_metrics = result.metrics() if result is not None else (saved_metrics or {})
+        self.zoom.setEnabled(capture.archived_waveform is None)
+        if capture.archived_waveform is not None:
+            self.zoom.setChecked(False)
+        self.checks[2].setEnabled(result is not None)
+        self.cursor.setText("历史频谱 · 1 Hz 单列 ASD" if capture.compact_spectrum else "每 3 秒更新完整频谱")
         self.set_zoom()
         self.reset_frequency_range = True
         self.redraw_frequency()
-        for b, score in zip(self.bars, result.rules):
-            b.setValue(min(150, int(score*100)))
-            b.setFormat(f"{score:.3f}×")
-            color = "#f43f5e" if score >= 1.05 else "#38bdf8"
+        values = self.capture_metrics
+        for i, b in enumerate(self.bars, 1):
+            score = values.get(f"R{i}")
+            b.setValue(min(150, int(score*100)) if score is not None else 0)
+            b.setFormat(f"{score:.3f}×" if score is not None else "—")
+            color = "#f43f5e" if score is not None and score >= 1.05 else "#38bdf8"
             b.setStyleSheet(f"QProgressBar::chunk {{background:{color}}}")
-        self.details.setText(f"FM {result.fm:.2f}    FH {result.fh:.2f}    FU {result.fu:.2f}\n"
-                             f"A300 {result.a300:.2f}    A600 {result.a600:.2f}    1X {result.f1x} Hz\n"
-                             f"U30G {result.u30g:.3f}    14790sn {result.sn14790:.3f}    W5_sn {result.w5_sn:.3f}")
-        self.last_focus.setText(f"FM {result.fm:.2f}   ·   FH {result.fh:.2f}")
+        if "FU" in values:
+            self.details.setText(f"FM {values['FM']:.2f}    FH {values['FH']:.2f}    FU {values['FU']:.2f}\n"
+                                 f"A300 {values['A300']:.2f}    A600 {values['A600']:.2f}    1X {values['F1X']} Hz\n"
+                                 f"U30G {values['U30G']:.3f}    14790sn {values['SN14790']:.3f}    W5_sn {values['W5_sn']:.3f}")
+            self.last_focus.setText(f"FM {values['FM']:.2f}   ·   FH {values['FH']:.2f}")
+        else:
+            self.details.setText("无已保存判定指标")
+            self.last_focus.setText("无已保存 FM / FH")
 
     def redraw_frequency(self):
         chart = self.fft
@@ -259,10 +282,11 @@ class EngineeringView(QWidget):
         curve = chart.plot(capture.spectrum.asd_full, pen="#fbbf24")
         curve.setZValue(2)
         harm, mask, bg, rules = (cb.isChecked() for cb in self.checks)
-        if bg:
+        if bg and result is not None:
             chart.plot(result.background, pen="#38bdf8")
-        if harm:
-            for name, freq in markers(result.f1x).items():
+        f1x = self.capture_metrics.get("F1X")
+        if harm and f1x is not None:
+            for name, freq in markers(f1x).items():
                 chart.addItem(pg.InfiniteLine(freq, pen="#397188", label=name))
         spans = set()
         if rules:
@@ -287,9 +311,13 @@ class EngineeringView(QWidget):
             if 0 <= hz < len(full):
                 start, stop = max(0, hz - 3), min(len(full), hz + 4)
                 peak = start + int(full[start:stop].argmax())
-                background = self.last[1].background[peak]
-                denom = max(background + 2, 3.5 if peak < 10000 else 6.5)
-                sn = f"    SNR {(full[peak] + 2)/denom:.3f}" if np.isfinite(background) else ""
+                sn = ""
+                result = self.last[1]
+                if result is not None:
+                    background = result.background[peak]
+                    denom = max(background + 2, 3.5 if peak < 10000 else 6.5)
+                    if np.isfinite(background):
+                        sn = f"    SNR {(full[peak] + 2)/denom:.3f}"
                 self.cursor.setText(f"{peak:,} Hz    ASD {full[peak]:.3f} mm/s²/√Hz{sn}")
 
     def history_dates(self):

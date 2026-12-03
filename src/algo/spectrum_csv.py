@@ -5,6 +5,7 @@ import numpy as np
 from .fft_asd import BINS, Spectrum
 
 GRID_HEADER = "frequency_hz,asd_int_mm_s2_sqrt_hz,asd_full_mm_s2_sqrt_hz"
+ARCHIVE_HEADER = "frequency_hz,asd_mm_s2_sqrt_hz"
 
 
 def read_spectrum(path):
@@ -35,3 +36,8 @@ def read_spectrum(path):
 def write_spectrum_csv(path, spectrum):
     data = np.column_stack((np.arange(BINS), spectrum.asd_int, spectrum.asd_full))
     np.savetxt(path, data, fmt=("%d", "%.9g", "%.9g"), delimiter=",", header=GRID_HEADER, comments="")
+
+
+def write_compact_spectrum_csv(path, spectrum):
+    data = np.column_stack((np.arange(BINS), spectrum.asd_full))
+    np.savetxt(path, data, fmt=("%d", "%.2f"), delimiter=",", header=ARCHIVE_HEADER, comments="")

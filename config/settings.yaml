@@ -61,8 +61,7 @@ algorithm_v34:
 storage:
   sqlite_path: "./data/live_records.db"
   export_dir: "./exports"
-  auto_archive_raw: true             # 全量时域 NPZ 与 1 Hz 双网格频谱 CSV
-  raw_retention_days: 90
+  auto_archive_raw: true             # 10 ms 时域与 1 Hz 单列 ASD CSV，长期保留
   tray_mapping_db: ""                # 可选，指向旧工位的只读 traceability.db
 
 traceability:
