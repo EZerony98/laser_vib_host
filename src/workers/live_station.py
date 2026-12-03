@@ -37,7 +37,11 @@ def measure(driver, algorithm, cancel, deadline, *, on_samples=None, on_retry=No
                 continue
         except Exception as exc:
             return Outcome("RET", attempt, message=str(exc))
-        return Outcome(RESULT_OUTPUTS.get(result.zone, "RET"), attempt, capture, result)
+        output = RESULT_OUTPUTS.get(result.zone)
+        if output is not None:
+            return Outcome(output, attempt, capture, result)
+        reason = "原位重测后仍异常，自动判 NG" if attempt == 2 else "自动补采已关闭，测量异常判 NG"
+        return Outcome("NG", attempt, capture, result, message=reason)
 
 
 @dataclass(frozen=True)

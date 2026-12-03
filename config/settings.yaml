@@ -40,7 +40,7 @@ plc_fins:
   heartbeat_interval_ms: 1000
   heartbeat_timeout_sec: 3.0
   auto_resume_stable_sec: 1.0
-  same_position_retry_rounds: 1     # 单轮补采仍 RET 后额外在原位再跑 1 轮
+  same_position_retry_rounds: 1     # 采集返回设备异常时额外在原位再跑 1 轮
   same_position_retry_delay_ms: 350
   positions_per_tray: 10
   addresses:
@@ -55,7 +55,8 @@ plc_fins:
 algorithm_v34:
   auto_insitu_retest_on_speckle: true  # [0.70<=Sev<1.05 且 FH>=26] 原位延时 0.2s 补采
   auto_insitu_retest_on_warn090: true  # [0.90<=Sev<1.05] 临界灰区原位延时 0.2s 补采
-  auto_insitu_retest_on_optical: true  # 单次光路异常先原位延时 0.3s 复采，复采仍需重测时停住当前点位
+  auto_insitu_retest_on_optical: true  # 无回光或失焦时，原位延时 0.3s 补采
+  auto_insitu_retest_on_speed: true    # 未启转或偏速时，原位延时 0.3s 补采
   station_fh_warn_median: 22.0         # 近 20 台滑动 FH 中位数超限亮黄灯提示调焦
 
 storage:

@@ -338,7 +338,8 @@ class MainWindow(QMainWindow):
             "手动采集使用 T7 连续读取，每 3 秒生成一条完整记录。\n"
             "进入自动化后，由 PLC 到位信号启动检测，整托完成后自动保存 CSV。\n"
             "每次测试的数据按 SN 自动保存，勾选后长期保存精简时域和 FFT。\n"
-            "V3.4 在临界预警、高散斑或光路异常时按条件原位补采。界面显示最终判定和采集次数。\n"
+            "自动化中光路异常、未启转或偏速、临界预警、高散斑会按条件原位重测。"
+            "重测后仍异常时记录 NG，由 PLC 确认后继续下一点。\n"
             "双击记录可查看已保存的波形和频谱。")
 
     def save_calibration(self, values):
@@ -510,8 +511,9 @@ class MainWindow(QMainWindow):
 
     def show_retry(self, reason):
         if self.live.auto_setup is not None:
-            self.prod.paint_verdict("BUSY", f"{reason} · 原位补采第 2 次")
-            self.append_log(f"{reason} · 原位补采第 2 次")
+            message = f"{reason} · 原位重测（第 2 次采集）"
+            self.prod.paint_verdict("BUSY", message)
+            self.append_log(message)
 
     def show_outcome(self, source, detail, outcome):
         row = self.repo.run(outcome.run_id) if outcome.run_id is not None else None

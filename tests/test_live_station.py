@@ -6,7 +6,7 @@ import os
 import socket
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from threading import Event, Thread
 from time import monotonic
 
@@ -116,7 +116,7 @@ class T7IntegrationTest(unittest.TestCase):
                     T7Driver(device_settings(SETTINGS["labjack_t7"]), ljm=fake).acquire()
                 self.assertEqual(fake.calls[-2:], ["stop", "close"])
 
-    def test_original_v34_retry_conditions_and_second_result(self):
+    def test_automatic_retries_measurement_quality_once(self):
         class Cancel(Event):
             def __init__(self):
                 super().__init__()
@@ -130,18 +130,43 @@ class T7IntegrationTest(unittest.TestCase):
             cases = {name: read_spectrum(materialize(folder, name))
                      for name in ("clean", "warning", "speckle", "loss", "defocus", "high_b", "off_speed")}
             expected = (
-                (("clean",), "OK", []), (("high_b",), "NG", []), (("off_speed",), "RET", []),
-                (("warning", "high_b"), "NG", [0.2]), (("speckle", "clean"), "OK", [0.2]),
-                (("loss", "clean"), "OK", [0.3]), (("defocus", "loss"), "RET", [0.3]),
+                (("clean",), "OK", []),
+                (("high_b",), "NG", []),
+                (("off_speed", "clean"), "OK", [0.3]),
+                (("off_speed", "off_speed"), "NG", [0.3]),
+                (("warning", "high_b"), "NG", [0.2]),
+                (("warning", "warning"), "NG", [0.2]),
+                (("speckle", "clean"), "OK", [0.2]),
+                (("speckle", "speckle"), "NG", [0.2]),
+                (("loss", "clean"), "OK", [0.3]),
+                (("loss", "loss"), "NG", [0.3]),
+                (("defocus", "loss"), "NG", [0.3]),
             )
+            # Older station configurations do not have the speed retry flag.
+            algorithm = dict(SETTINGS["algorithm_v34"])
+            algorithm.pop("auto_insitu_retest_on_speed", None)
             for inputs, output, delays in expected:
                 with self.subTest(inputs=inputs):
                     spectra = iter(cases[name] for name in inputs)
                     driver = SimpleNamespace(acquire=lambda **_: Capture("测试输入", next(spectra)))
                     cancel = Cancel()
-                    outcome = measure(driver, SETTINGS["algorithm_v34"], cancel, monotonic() + 8.5)
+                    outcome = measure(driver, algorithm, cancel, monotonic() + 8.5)
                     self.assertEqual((outcome.output, outcome.attempts), (output, len(inputs)))
                     self.assertEqual(cancel.delays, delays)
+
+
+    def test_capture_error_remains_station_retest(self):
+        with TemporaryDirectory() as folder:
+            loss = Capture("测试输入", read_spectrum(materialize(folder, "loss")))
+        for attempts in ((OSError("T7 断开"),), (loss, OSError("T7 断开"))):
+            with self.subTest(attempt_count=len(attempts)):
+                driver = SimpleNamespace(acquire=Mock(side_effect=attempts))
+                cancel = Event()
+                with patch.object(cancel, "wait", return_value=False):
+                    outcome = measure(driver, SETTINGS["algorithm_v34"], cancel, monotonic() + 8.5)
+                self.assertEqual((outcome.output, outcome.attempts), ("RET", len(attempts)))
+                self.assertEqual(outcome.message, "T7 断开")
+                self.assertIsNone(outcome.result)
 
 
 class FinsAutomationTest(unittest.TestCase):
@@ -196,10 +221,44 @@ class FinsAutomationTest(unittest.TestCase):
         self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 0), ("pc_command_word", PC_START)])
         self.assertEqual([result[2].output for result in self.results], ["OK", "NG"])
 
-    def test_retest_does_not_advance_and_releases_only_valid_ng(self):
+    def test_repeat_speed_failure_completes_ng_and_advances_after_plc_ack(self):
+        self.step()
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        self.step(time=3)
+        self.step(position=2, time=4)
+        self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
+
+        spectrum = read_spectrum(materialize(self.repo.path.parent, "off_speed"))
+        driver = SimpleNamespace(acquire=Mock(return_value=Capture("AIN3", spectrum)))
+        cancel = self.cancels[-1]
+        with patch.object(cancel, "wait", return_value=False):
+            final = measure(driver, SETTINGS["algorithm_v34"], cancel, monotonic() + 8.5)
+        self.assertEqual(driver.acquire.call_count, 2)
+        self.jobs[-1].set_result(final)
+        self.step(position=2, time=10.5)
+
+        # The prior OK bit stays set and the NG bit stays clear.
+        self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 1 << 1), ("pc_command_word", PC_DONE)])
+        batch = self.repo.open_batch(101)
+        self.assertEqual(batch.results, {1: "OK", 2: "NG"})
+        self.assertIsNone(batch.pending)
+        self.assertIsNone(self.auto.retest)
+        row = self.repo.rows(limit=1)[0]
+        self.assertEqual((row["position"], row["output"], row["attempts"]), (2, "NG", 2))
+        self.assertIn("未启转或转速偏离", row["detail"])
+        self.assertIn("原位重测后仍异常", row["detail"])
+
+        self.step(position=2, time=10.6)
+        self.assertEqual(len(self.jobs), 2)
+        self.step(position=3, time=10.7)
+        self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
+        self.assertEqual(self.auto.running.position, 3)
+        self.assertEqual(len(self.jobs), 3)
+
+    def test_capture_errors_keep_same_position_for_retest(self):
         self.step(position=2)
         before = self.writes.copy()
-        self.jobs[-1].set_result(Outcome("RET", 2, message="仍需重测"))
+        self.jobs[-1].set_result(Outcome("RET", 1, message="T7 断开"))
         self.step(position=2, time=6.5)
         self.assertEqual(self.writes, before)
         self.assertTrue(self.auto.armed)
@@ -210,7 +269,7 @@ class FinsAutomationTest(unittest.TestCase):
         self.step(position=2, time=7.1)
         self.assertEqual(len(self.jobs), 2)
         self.assertEqual(self.writes, before)
-        self.jobs[-1].set_result(Outcome("RET", 2, message="仍需重测"))
+        self.jobs[-1].set_result(Outcome("RET", 1, message="T7 断开"))
         self.step(position=2, time=10)
         self.step(position=2, time=11)
         self.assertEqual(len(self.jobs), 2)

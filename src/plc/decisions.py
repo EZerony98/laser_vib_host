@@ -2,6 +2,7 @@ from src.algo.v34_engine import Zone
 
 RETRIES = {
     Zone.LOSS: ("optical", 300), Zone.DEFOCUS: ("optical", 300),
+    Zone.SPEED: ("speed", 300),
     Zone.WARNING: ("warn090", 200), Zone.SPECKLE: ("speckle", 200),
 }
 RESULT_OUTPUTS = {Zone.OK: "OK", Zone.NG: "NG"}
@@ -9,7 +10,7 @@ RESULT_OUTPUTS = {Zone.OK: "OK", Zone.NG: "NG"}
 
 def retry_delay_ms(zone, config):
     retry = RETRIES.get(zone)
-    if retry and config["auto_insitu_retest_on_" + retry[0]]:
+    if retry and config.get("auto_insitu_retest_on_" + retry[0], True):
         return retry[1]
     return 0
 
