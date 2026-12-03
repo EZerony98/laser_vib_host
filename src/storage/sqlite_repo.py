@@ -133,25 +133,37 @@ class Repository:
 
     def open_batch(self, tray):
         with closing(self.connect()) as db:
-            row = db.execute(
-                "SELECT id,tray,model,operator,started,pending FROM tray_batches WHERE tray=? AND finished IS NULL",
-                (tray,)).fetchone()
-            if row is None:
-                return None
-            results = dict(db.execute(
-                "SELECT position,output FROM runs WHERE batch_id=? AND output IN ('OK','NG')", (row[0],)))
+            return self._open_batch(db, tray)
+
+    @staticmethod
+    def _open_batch(db, tray):
+        row = db.execute(
+            "SELECT id,tray,model,operator,started,pending FROM tray_batches WHERE tray=? AND finished IS NULL",
+            (tray,)).fetchone()
+        if row is None:
+            return None
+        results = dict(db.execute(
+            "SELECT position,output FROM runs WHERE batch_id=? AND output IN ('OK','NG')", (row[0],)))
         return TrayBatch(*row, results)
 
-    def begin_batch(self, tray, model, operator):
-        batch = self.open_batch(tray)
-        if batch is not None:
-            if batch.model != model:
-                raise ValueError(f"托盘 {tray} 的断点属于型号 {batch.model}，请选择该型号或清空该托盘断点")
-            return batch
+    def begin_batch(self, tray, model, operator, *, mapping_cycle=None, replaces=None):
         with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             started = datetime.now().isoformat(timespec="seconds")
-            cursor = db.execute("INSERT INTO tray_batches(tray, model, operator, started) VALUES(?, ?, ?, ?)",
-                                (tray, model, operator, started))
+            if replaces is not None:
+                changed = db.execute("""UPDATE tray_batches SET finished=?, disposition='superseded'
+                                        WHERE id=? AND tray=? AND finished IS NULL""",
+                                     (started, replaces, tray)).rowcount
+                if changed != 1:
+                    raise ValueError(f"托盘 {tray} 的旧断点已改变")
+            else:
+                batch = self._open_batch(db, tray)
+                if batch is not None:
+                    if batch.model != model:
+                        raise ValueError(f"托盘 {tray} 的断点属于型号 {batch.model}，请选择该型号或清空该托盘断点")
+                    return batch
+            cursor = db.execute("""INSERT INTO tray_batches(tray, model, operator, started, mapping_cycle)
+                                  VALUES(?, ?, ?, ?, ?)""", (tray, model, operator, started, mapping_cycle))
             return TrayBatch(cursor.lastrowid, tray, model, operator, started, None, {})
 
     def begin_position(self, batch_id, position):

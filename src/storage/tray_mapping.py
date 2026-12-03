@@ -201,7 +201,7 @@ class TraceabilityStore:
             row = connection.execute(
                 """
                 SELECT p.tray_cycle_id, p.tray_id, p.tray_slot, p.product_sn,
-                       p.scanned_at
+                       p.scanned_at, c.loaded_at
                 FROM tray_products AS p
                 JOIN tray_cycles AS c ON c.tray_cycle_id = p.tray_cycle_id
                 WHERE p.tray_id = ? AND p.tray_slot = ? AND ((? IS NULL AND c.status = 'active') OR c.tray_cycle_id = ?)

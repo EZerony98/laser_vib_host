@@ -1,4 +1,5 @@
 from concurrent.futures import Future
+from datetime import datetime, timedelta
 import json
 from tempfile import TemporaryDirectory
 from pathlib import Path
@@ -21,8 +22,9 @@ from src.daq.t7_driver import T7Driver, device_settings
 from src.plc.fins_automation import (AutoSetup, Automation, LegacyFins, Outcome, PlcState, PC_START,
                                     PC_STOP, PC_DONE, PC_FAULT, PLC_READY, PLC_COMPLETE, PLC_EMERGENCY)
 from src.plc.fins_udp import FinsUdpClient
-from src.storage.sqlite_repo import Repository
+from src.storage.sqlite_repo import Repository, RunIdentity
 from src.storage.station_records import StationRecords
+from src.storage.tray_mapping import TraceabilityStore
 from src.workers.live_station import measure
 from tests.fixtures.spectra import materialize
 
@@ -197,6 +199,13 @@ class FinsAutomationTest(unittest.TestCase):
         self.plc = PlcState(tray, status, position, 12)
         self.auto.tick(self.plc, self.setup, True, time, retry_requested=retry)
 
+    def bind_tray(self, cycle, loaded_at):
+        mapping = TraceabilityStore(self.repo.path.parent / "mapping.db")
+        self.records.mapping = mapping.database_path
+        mapping.save_mapping_batch({"tray_cycle_id": cycle, "tray_id": "101", "loaded_at": loaded_at.isoformat(),
+                                    "items": [{"tray_slot": i, "product_sn": f"{cycle}-SN{i}"}
+                                              for i in range(1, 11)]})
+
     def test_forward_skips_hold_done_and_export_completed_tray(self):
         self.step(position=2)
         self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 0), ("pc_command_word", PC_START)])
@@ -290,6 +299,78 @@ class FinsAutomationTest(unittest.TestCase):
         self.assertIn("等待原点位 1", self.auto.note)
         self.step(position=1, time=7)
         self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
+
+    def test_reused_tray_waits_for_new_binding_then_tests_plc_position_one(self):
+        now = datetime.now().astimezone()
+        self.bind_tray("old", now - timedelta(minutes=2))
+        self.step(position=2)
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        self.step(position=2, time=3)
+        self.step(position=5, time=4)
+        old = self.repo.open_batch(101)
+        self.assertEqual((old.pending, old.results), (5, {2: "OK"}))
+        self.assertEqual(self.repo.mapping_cycle(old.id), "old")
+
+        self.auto = Automation(self.io, SETTINGS["plc_fins"], self.submit, self.report, self.records)
+        before = self.writes.copy()
+        self.step(time=5)
+        self.assertEqual(self.writes, before)
+        self.assertIn("等待新批次跑合绑定", self.auto.note)
+        self.assertEqual(self.repo.open_batch(101).id, old.id)
+
+        self.bind_tray("delayed", now - timedelta(minutes=1))
+        self.step(time=5.5)
+        self.assertEqual(self.writes, before)
+        self.bind_tray("new", now + timedelta(minutes=2))
+        self.step(time=6)
+        fresh = self.repo.open_batch(101)
+        self.assertNotEqual(fresh.id, old.id)
+        self.assertEqual(self.repo.mapping_cycle(fresh.id), "new")
+        self.assertEqual((fresh.pending, fresh.results), (1, {}))
+        self.assertEqual(self.writes[len(before):], [("pc_command_word", 0),
+                         ("spectrum_ok_word", 0), ("pc_command_word", PC_START)])
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        self.step(time=9)
+        self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 1 << 1), ("pc_command_word", PC_DONE)])
+        self.assertEqual(self.repo.rows(batch_id=fresh.id)[0]["serial"], "new-SN1")
+        self.assertEqual(self.repo.rows(batch_id=old.id)[0]["serial"], "old-SN2")
+
+    def test_between_trays_old_point_one_result_never_released_with_a_later_checkpoint(self):
+        now = datetime.now().astimezone()
+        self.bind_tray("old", now - timedelta(minutes=2))
+        old = self.repo.begin_batch(101, "C68", "张工", mapping_cycle="old")
+        for position in (1, 5):
+            self.repo.begin_position(old.id, position)
+            self.records.save(RunIdentity(tray="101", position=position, batch_id=old.id),
+                              Outcome("OK", 1), archive=False)
+        self.auto.armed = True  # Waiting for the next tray after a completed one.
+        self.step(time=5)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.jobs, [])
+        self.bind_tray("new", now + timedelta(minutes=2))
+        self.step(time=6)
+        self.assertEqual(self.writes, [("spectrum_ok_word", 0), ("pc_command_word", PC_START)])
+        self.assertEqual(self.auto.running.position, 1)
+        self.assertEqual(self.repo.open_batch(101).results, {})
+
+    def test_reused_tray_waits_until_cancelled_capture_exits(self):
+        now = datetime.now().astimezone()
+        self.bind_tray("old", now - timedelta(minutes=2))
+        self.step(position=5)
+        old = self.repo.open_batch(101)
+        before = self.writes.copy()
+        self.bind_tray("new", now + timedelta(minutes=2))
+        self.step(time=1)
+        self.assertTrue(self.cancels[-1].is_set())
+        self.step(time=2)
+        self.assertEqual(self.writes, before)
+        self.assertEqual(self.repo.open_batch(101).id, old.id)
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        self.step(time=3)
+        self.assertEqual(self.writes[len(before):], [("pc_command_word", 0),
+                         ("spectrum_ok_word", 0), ("pc_command_word", PC_START)])
+        self.assertEqual(self.auto.running.position, 1)
+        self.assertEqual(self.repo.rows(batch_id=old.id), [])
 
     def test_timeout_and_position_change_cannot_release_previous_result(self):
         for position, time in ((2, 1), (1, 8.5)):

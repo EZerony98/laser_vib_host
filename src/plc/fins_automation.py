@@ -191,7 +191,23 @@ class Automation:
                 self.stop(f"自动化中止 · {exc}", fault=True)
         self.flush_command()
 
+    @staticmethod
+    def returned_to_first_position(batch, plc):
+        return (batch is not None and plc.tray == batch.tray and plc.ready and not plc.complete
+                and plc.position == 1 and max(batch.pending or 0, *batch.results, 0) > 1)
+
+    def replace_batch(self, batch, setup, is_requested):
+        cycle = self.records.available_mapping_cycle(batch.tray, after=batch.started)
+        if cycle is None or (is_requested is not None and not is_requested()):
+            point = batch.pending or max(batch.results)
+            self.note = (f"托盘 {batch.tray} 原断点在点位 {point} · PLC 当前点位 1"
+                         " · 若已换料，等待新批次跑合绑定")
+            return None
+        return self.records.repo.begin_batch(batch.tray, setup.model, setup.operator,
+                                             mapping_cycle=cycle, replaces=batch.id)
+
     def advance(self, plc, setup, device_ready, now, is_requested, retry_requested):
+        replacement = None
         if not self.armed:
             if not device_ready or self.worker_busy:
                 self.note = "等待 LabJack 连接"
@@ -201,16 +217,36 @@ class Automation:
                 return
             if plc.tray > 0:
                 saved = self.records.repo.open_batch(plc.tray)
-                if saved is not None and saved.pending not in (None, plc.position):
+                if self.returned_to_first_position(saved, plc):
+                    replacement = self.replace_batch(saved, setup, is_requested)
+                    if replacement is None:
+                        return
+                elif saved is not None and saved.pending not in (None, plc.position):
                     self.note = (f"托盘 {plc.tray} 等待原点位 {saved.pending} 重测"
                                  f" · PLC 当前点位 {plc.position}")
                     return
             self.command(0)
             self.armed = True
             self.faulted = False
-            self.batch = None
+            self.batch = replacement
+            self.restore_mask = replacement is not None
             self.tray_complete = False
             self.saved_path = None
+        elif not self.tray_complete and not self.worker_busy and self.returned_to_first_position(self.batch, plc):
+            self.resume_since = None
+            if not self.restore_mask or self.done_at is not None:
+                self.command(0)
+                self.done_at = None
+                self.restore_mask = True
+            if not device_ready:
+                self.note = "等待 LabJack 连接"
+                return
+            replacement = self.replace_batch(self.batch, setup, is_requested)
+            if replacement is None:
+                return
+            self.batch = replacement
+            self.retest = None
+            self.note = f"托盘 {plc.tray} 已识别新批次 · PLC 点位 1"
         if self.paused:
             if not self.resume_ready(plc, device_ready, now):
                 return
@@ -249,8 +285,14 @@ class Automation:
             self.note = f"等待有效 PLC 托盘号或点位（{plc.tray} / {plc.position}）"
             return
         if self.batch is None:
-            self.batch = self.records.repo.begin_batch(tray, setup.model, setup.operator)
+            cycle = self.records.available_mapping_cycle(tray) if not plc.complete else None
+            self.batch = self.records.repo.begin_batch(tray, setup.model, setup.operator, mapping_cycle=cycle)
             self.restore_mask = True
+            if self.returned_to_first_position(self.batch, plc):
+                replacement = self.replace_batch(self.batch, setup, is_requested)
+                if replacement is None:
+                    return
+                self.batch = replacement
         elif self.batch.tray != tray:
             self.pause(f"托盘已改变，等待原托盘 {self.batch.tray}")
             return
@@ -276,6 +318,8 @@ class Automation:
         else:
             self.retest_rounds = 0
             self.start_position(plc.position, now, is_requested)
+            if replacement is not None and self.running is not None:
+                self.note += " · 已切换到新跑合批次"
 
     def hold_for_retest(self, reason, now, *, automatic=False):
         position = self.running.position

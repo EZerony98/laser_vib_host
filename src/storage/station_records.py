@@ -11,6 +11,7 @@ import numpy as np
 from src.daq.base_driver import ac_signal
 from src.plc.decisions import REASONS
 from .csv_exporter import write_record_csv
+from .sqlite_repo import RunIdentity
 from .traceability import result_payload
 from .tray_mapping import ProductMappingNotFoundError
 
@@ -41,7 +42,7 @@ class StationRecords:
                 with closing(sqlite3.connect(self.mapping.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
                     db.row_factory = sqlite3.Row
                     row = db.execute("""
-                        SELECT p.product_sn, p.tray_cycle_id, p.tray_id, p.tray_slot
+                        SELECT p.product_sn, p.tray_cycle_id, p.tray_id, p.tray_slot, c.loaded_at
                         FROM tray_products p JOIN tray_cycles c ON c.tray_cycle_id=p.tray_cycle_id
                         WHERE p.tray_id=? AND p.tray_slot=?
                             AND ((? IS NULL AND c.status='active') OR c.tray_cycle_id=?)
@@ -55,6 +56,17 @@ class StationRecords:
         except sqlite3.Error as exc:
             LOGGER.warning("无法读取托盘 %s 点位 %s 的 SN 映射：%s", tray, position, exc)
         return product
+
+    def available_mapping_cycle(self, tray, *, after=None):
+        product = self.find_product(RunIdentity(tray=str(tray), position=1))
+        if product is None or self.repo.mapping_cycle_used(product["tray_cycle_id"]):
+            return None
+        if after is not None:
+            # An unclaimed binding can still be a delayed delivery from before this checkpoint.
+            loaded = datetime.fromisoformat(product["loaded_at"]).astimezone()
+            if loaded <= datetime.fromisoformat(after).astimezone():
+                return None
+        return product["tray_cycle_id"]
 
     def save(self, identity, outcome, *, archive, mode="production"):
         product = self.find_product(identity)
