@@ -1,6 +1,6 @@
 """FINS polling owns the station state. One device thread owns the T7 stream."""
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import logging
 from threading import Event
 from time import monotonic
@@ -190,9 +190,9 @@ class LiveStation(QThread):
             driver = self.driver()
 
             def publish(outcome):
-                source, detail = self.records.save(request.identity, outcome,
-                                                   archive=request.archive, mode="manual")
-                self.manual_captured.emit(source, detail, outcome)
+                source, detail, run_id = self.records.save(request.identity, outcome,
+                                                           archive=request.archive, mode="manual")
+                self.manual_captured.emit(source, detail, replace(outcome, run_id=run_id))
 
             preview = PreviewBuffer(driver.calibration, self.preview.emit)
             return collect(driver, request.cancel, publish, preview.append)

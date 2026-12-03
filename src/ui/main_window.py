@@ -5,7 +5,8 @@ from pathlib import Path
 import sqlite3
 from statistics import median
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
 from PyQt6.QtWidgets import (QCheckBox, QFileDialog, QHBoxLayout, QInputDialog, QLineEdit,
                              QMainWindow, QMessageBox, QPlainTextEdit, QPushButton,
                              QSplitter, QVBoxLayout, QWidget)
@@ -18,7 +19,7 @@ from src.daq.t7_driver import device_settings
 from src.plc.fins_automation import AutoSetup
 from src.storage.csv_exporter import write_records, write_snapshot
 from src.storage.excel_exporter import export_history
-from src.storage.sqlite_repo import Repository, RunIdentity
+from src.storage.sqlite_repo import Repository, RunIdentity, file_prefix
 from src.storage.station_records import StationRecords
 from src.storage.traceability import Traceability, legacy_profile_path, load_traceability
 from src.workers.live_station import LiveStation
@@ -50,6 +51,7 @@ class MainWindow(QMainWindow):
         self.manual_tray_edited = False
         self.live_state = None
         self.view_batch = None
+        self.capture_row = None
         self.mapping_message = "跑合映射 · 待配置"
         self.view_mark = self.repo.last_id()
         self.recent, self.history = [], []
@@ -154,6 +156,7 @@ class MainWindow(QMainWindow):
         self.mapping_status = label(self.mapping_message, "small")
         activity.addWidget(self.mapping_status)
         activity.addStretch()
+        self.action(activity, "打开归档", self.open_archive).setToolTip(str(self.repo.sn_dir))
         self.mapping_setup_button = self.action(activity, "映射设置", self.choose_legacy_config)
         self.process_log = QPlainTextEdit(readOnly=True)
         self.process_log.setMaximumBlockCount(200)
@@ -511,10 +514,14 @@ class MainWindow(QMainWindow):
             self.append_log(f"{reason} · 原位补采第 2 次")
 
     def show_outcome(self, source, detail, outcome):
+        row = self.repo.run(outcome.run_id) if outcome.run_id is not None else None
         if outcome.result is not None:
             self.eng.update_capture(outcome.capture, outcome.result)
+            self.capture_row = row
         self.prod.show_result(outcome, detail)
         self.append_log(f"{outcome.output} · {source} · {outcome.attempts} 次采集 · {detail}")
+        if row and row["file_prefix"]:
+            self.append_log(f"本地归档 · {self.repo.archive_path(row['file_prefix'], '测试数据')}")
         self.refresh()
 
     def closeEvent(self, event):
@@ -564,6 +571,7 @@ class MainWindow(QMainWindow):
                 return
             result = None if capture.compact_spectrum else evaluate(capture.spectrum)
             self.eng.update_capture(capture, result, saved_metrics=json.loads(row["metrics"]))
+            self.capture_row = row
             self.update_controls()
             self.statusBar().showMessage(f"历史记录 · {row['source']}", 5000)
         except (OSError, ValueError, KeyError) as exc:
@@ -592,6 +600,23 @@ class MainWindow(QMainWindow):
         self.refresh()
         self.append_log("当前流水已清空")
 
+    def open_archive(self):
+        row = self.capture_row or next(iter(self.repo.rows(limit=1)), None)
+        folder = self.repo.sn_dir
+        if row and row["file_prefix"]:
+            folder = self.repo.archive_path(row["file_prefix"], "测试数据").parent
+        if not folder.is_dir():
+            self.statusBar().showMessage(f"尚无按 SN 保存的文件 · {folder}", 6000)
+        elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve()))):
+            self.statusBar().showMessage(f"无法打开归档目录 · {folder}", 6000)
+
+    @staticmethod
+    def export_name(row, kind):
+        if row is None:
+            return f"{kind}.csv"
+        prefix = row["file_prefix"] or file_prefix(row["serial"], datetime.fromisoformat(row["time"]), row["id"])
+        return f"{Path(prefix).name}_{kind}.csv"
+
     def save_csv(self, title, filename, write):
         path, _ = QFileDialog.getSaveFileName(self, title, filename, "CSV (*.csv)")
         if not path:
@@ -608,18 +633,23 @@ class MainWindow(QMainWindow):
     def save_records(self):
         rows = self.batch_rows()
         if rows:
-            self.save_csv("保存检测记录", "records.csv", lambda path: write_records(path, reversed(rows)))
+            serials = {row["serial"] for row in rows}
+            row = rows[0] if len(serials) == 1 else None
+            filename = self.export_name(row, "检测记录" if row else "检测汇总")
+            self.save_csv("保存检测记录", filename, lambda path: write_records(path, reversed(rows)))
 
     def export_snapshot(self):
         if self.eng.last is not None:
             capture, _ = self.eng.last
-            self.save_csv("导出当前波形/频谱", "snapshot.csv", lambda path: write_snapshot(path, capture))
+            filename = self.export_name(self.capture_row, "导出波形频谱")
+            self.save_csv("导出当前波形/频谱", filename, lambda path: write_snapshot(path, capture))
 
     def export_spectrum(self):
         if self.eng.last is not None:
             capture, _ = self.eng.last
             write = write_compact_spectrum_csv if capture.compact_spectrum else write_spectrum_csv
-            self.save_csv("导出原始频谱", "spectrum.csv", lambda path: write(path, capture.spectrum))
+            filename = self.export_name(self.capture_row, "导出频谱")
+            self.save_csv("导出原始频谱", filename, lambda path: write(path, capture.spectrum))
 
     def export_history(self):
         path, _ = QFileDialog.getSaveFileName(self, "导出历史记录", "V3.4_FINS.xlsx", "Excel (*.xlsx)")

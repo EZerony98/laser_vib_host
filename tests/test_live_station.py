@@ -389,6 +389,7 @@ class LiveWindowTest(unittest.TestCase):
                 assert len(rows) == 1, traffic
                 self.assertIn("托盘 108 / 点位 4", rows[0]["source"])
                 self.assertEqual(rows[0]["output"], "OK")
+                self.assertIn("缺少产品 SN，文件按无SN归档", rows[0]["detail"])
                 index = traffic.index((3505, 1 << 4))
                 self.assertEqual(traffic[index + 1], (3500, PC_DONE))
                 saved = window.repo.capture(rows[0])
@@ -507,6 +508,22 @@ class LiveWindowTest(unittest.TestCase):
                 self.assertEqual(len(expected), 6)
                 self.assertEqual({path.relative_to(window.repo.sn_dir).as_posix()
                                   for path in window.repo.sn_dir.rglob("S-1_*.csv")}, expected)
+                latest, first = rows
+                latest_prefix = Path(latest["file_prefix"]).name
+                with patch.object(window, "save_csv") as save_csv:
+                    window.export_spectrum()
+                    window.save_records()
+                    self.assertEqual([call.args[1] for call in save_csv.call_args_list],
+                                     [f"{latest_prefix}_导出频谱.csv", f"{latest_prefix}_检测记录.csv"])
+                    window.playback(first)
+                    window.export_snapshot()
+                    first_prefix = Path(first["file_prefix"]).name
+                    self.assertEqual(save_csv.call_args.args[1], f"{first_prefix}_导出波形频谱.csv")
+                with patch("src.ui.main_window.QDesktopServices.openUrl", return_value=True) as open_url:
+                    window.open_archive()
+                    self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()),
+                                     (window.repo.sn_dir / Path(first["file_prefix"]).parent).resolve())
+                self.assertIn("本地归档", window.process_log.toPlainText())
                 self.assertEqual(window.repo.shift_stats()[0], 0)
                 self.assertTrue(all(address == 3503 for address in commands))
             finally:

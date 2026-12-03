@@ -62,6 +62,7 @@ class Outcome:
     capture: object = None
     result: object = None
     message: str = ""
+    run_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -353,12 +354,12 @@ class Automation:
         identity = RunIdentity(self.batch.model, self.batch.operator, str(self.batch.tray),
                                running.position, batch_id=self.batch.id)
         try:
-            source, detail = self.records.save(identity, outcome, archive=setup.archive)
+            source, detail, run_id = self.records.save(identity, outcome, archive=setup.archive)
         except (OSError, sqlite3.Error, ValueError) as exc:
             self.hold_for_retest(f"检测记录保存失败 · {exc}", now)
             self.report("", self.note, Outcome("RET", outcome.attempts))
             return
-        self.report(source, detail, outcome)
+        self.report(source, detail, replace(outcome, run_id=run_id))
         if outcome.output == "RET":
             self.hold_for_retest(detail or "判定仍需重测", now, automatic=True)
             return

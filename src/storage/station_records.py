@@ -75,6 +75,8 @@ class StationRecords:
             thresholds = [f"R{i} {score:.2f}×" for i, score in enumerate(result.rules, 1) if score >= 1]
             detail = " · ".join(filter(None, (REASONS[result.zone], *thresholds, detail)))
             metrics = result.metrics()
+        if not serial:
+            detail = " · ".join(filter(None, (detail, "缺少产品 SN，文件按无SN归档")))
         capture = outcome.capture
         if capture is not None and capture.voltage is not None:
             signal, unit = ac_signal(capture.voltage, capture.calibration)
@@ -100,7 +102,7 @@ class StationRecords:
             if error:
                 detail = " · ".join(filter(None, (detail, "共享追溯待重试")))
                 self.traceability.report(f"MES 共享追溯待重试 · {error}")
-        return source, detail
+        return source, detail, run_id
 
     def finish(self, batch, skipped):
         now = datetime.now()

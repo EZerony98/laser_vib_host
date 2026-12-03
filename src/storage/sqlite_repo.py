@@ -125,6 +125,12 @@ class Repository:
         with closing(self.connect()) as db:
             return db.execute("SELECT coalesce(max(id), 0) FROM runs").fetchone()[0]
 
+    def run(self, run_id):
+        with closing(self.connect()) as db:
+            db.row_factory = sqlite3.Row
+            row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+            return dict(row) if row else None
+
     def open_batch(self, tray):
         with closing(self.connect()) as db:
             row = db.execute(
