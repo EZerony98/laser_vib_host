@@ -22,7 +22,7 @@ LOGGER = logging.getLogger(__name__)
 
 DEFAULT_MAPPING = {"enabled": True, "bind_host": "0.0.0.0", "port": 8765}
 DEFAULT_MES = {
-    "enabled": True, "base_url": "http://192.168.40.40:8000",
+    "enabled": True, "base_url": "http://192.168.11.9:8000",
     "upload_path": "/api/test-records", "heartbeat_path": "/api/stations/heartbeat",
     "timeout_seconds": 3, "sync_interval_seconds": 10, "batch_size": 50,
 }
@@ -82,7 +82,7 @@ def load_traceability(root, settings, *, profile_path=None, explicit_path=None):
             config[name].update(settings.get(name, {}))
     config["mapping_api"] = dict(config.get("mapping_api", {}))
     config["mes"] = dict(config.get("mes", {}))
-    if str(config["mes"].get("base_url", "")).strip().rstrip("/") == "http://192.168.11.9:8000":
+    if str(config["mes"].get("base_url", "")).strip().rstrip("/") == "http://192.168.40.40:8000":
         config["mes"]["base_url"] = DEFAULT_MES["base_url"]
     config["mapping_api"]["token"] = os.getenv("SPECTRUM_MAPPING_TOKEN", config["mapping_api"].get("token", ""))
     config["mes"]["api_token"] = os.getenv("MES_API_TOKEN", config["mes"].get("api_token", ""))
