@@ -111,6 +111,17 @@ class TraceabilityTest(unittest.TestCase):
         self.assertEqual((config["station_code"], config["mapping_api"]["port"]), ("SPECTRUM_OLD", 8766))
         self.assertEqual(config["mes"]["base_url"], "http://127.0.0.1:12345")
 
+    def test_old_factory_mes_address_moves_to_new_address(self):
+        legacy = self.root / "legacy.json"
+        legacy.write_text(json.dumps({"traceability": {"mes": {
+            "enabled": True, "base_url": "http://192.168.11.9:8000/",
+            "raw_waveform_upload_path": "/api/test-records/{record_id}/raw-waveform",
+        }}}))
+        config = load_traceability(self.root, {}, explicit_path=legacy)
+        self.assertEqual(config["mes"]["base_url"], "http://192.168.40.40:8000")
+        self.assertTrue(config["mes"]["enabled"])
+        self.assertIn("raw_waveform_upload_path", config["mes"])
+
     def test_upload_retry_persists_and_ret_never_enters_mes(self):
         with fake_mes() as (url, state, traffic):
             service, records = self.services(url)
