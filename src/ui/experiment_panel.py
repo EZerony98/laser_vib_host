@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from PyQt6.QtCore import pyqtSignal
 from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QHBoxLayout,
                              QLabel, QMessageBox, QPushButton, QScrollArea, QVBoxLayout, QWidget)
@@ -7,13 +9,19 @@ from src.algo.v34_params import ExperimentProfile, LIMITS, SPECKLE_POLICIES, V34
 
 class ExperimentPanel(QWidget):
     save_requested = pyqtSignal(object)
+    activate_requested = pyqtSignal(object)
+    reset_requested = pyqtSignal()
+    unlock_requested = pyqtSignal()
 
     def __init__(self, profile):
         super().__init__()
         layout = QVBoxLayout(self)
         self.profile_label = QLabel(wordWrap=True)
         layout.addWidget(self.profile_label)
-        scroll = QScrollArea(widgetResizable=True)
+        self.unlock = QPushButton("解锁工艺设置")
+        self.unlock.clicked.connect(self.unlock_requested.emit)
+        layout.addWidget(self.unlock)
+        self.editor = QScrollArea(widgetResizable=True)
         fields = QWidget()
         form = QFormLayout(fields)
         self.active = QCheckBox("为本机测试记录计算旁路指标")
@@ -37,17 +45,23 @@ class ExperimentPanel(QWidget):
         self.policy = QComboBox()
         for key, label in SPECKLE_POLICIES.items():
             self.policy.addItem(label, key)
-        form.addRow("复测仍高散斑时的试验建议", self.policy)
-        scroll.setWidget(fields)
-        layout.addWidget(scroll, 1)
-        actions = QHBoxLayout()
-        reset = QPushButton("载入 V3.4 默认值")
-        reset.clicked.connect(lambda: self.load_fields(ExperimentProfile()))
-        save = QPushButton("保存试验配置")
-        save.clicked.connect(self.request_save)
-        actions.addWidget(reset)
-        actions.addWidget(save)
-        layout.addLayout(actions)
+        form.addRow("复测仍高散斑时的处置", self.policy)
+        self.editor.setWidget(fields)
+        layout.addWidget(self.editor, 1)
+        self.actions = QWidget()
+        actions = QVBoxLayout(self.actions)
+        load = QPushButton("载入当前生产参数")
+        load.clicked.connect(lambda: self.load_fields(replace(self.profile, params=self.profile.production_params)))
+        save = QPushButton("保存旁路试验")
+        save.clicked.connect(lambda: self.request_save(self.save_requested))
+        activate = QPushButton("保存并生效")
+        activate.setToolTip("门限和复测策略用于生产，去毛刺和包络开关用于旁路。")
+        activate.clicked.connect(lambda: self.request_save(self.activate_requested))
+        reset = QPushButton("一键恢复 V3.4 出厂冻结值")
+        reset.clicked.connect(self.reset_requested.emit)
+        for button in (load, save, activate, reset):
+            actions.addWidget(button)
+        layout.addWidget(self.actions)
         self.apply_profile(profile)
 
     @staticmethod
@@ -70,11 +84,20 @@ class ExperimentPanel(QWidget):
         self.policy.setCurrentIndex(self.policy.findData(profile.params.speckle_retry_fail_policy))
 
     def apply_profile(self, profile):
+        self.profile = profile
         self.load_fields(profile)
         current = profile.revision() if profile.enabled else "试验关闭"
-        self.profile_label.setText(f"当前生效 · {current} · 生产使用冻结 V3.4")
+        production = profile.production_params.revision()
+        policy = SPECKLE_POLICIES[profile.production_params.speckle_retry_fail_policy]
+        self.profile_label.setText(f"生产 · {production}\n复测仍高散斑 · {policy}\n旁路 · {current}")
 
-    def request_save(self):
+    def set_access(self, *, idle, unlocked):
+        self.unlock.setVisible(not unlocked)
+        self.unlock.setEnabled(idle)
+        self.editor.setEnabled(idle and unlocked)
+        self.actions.setEnabled(idle and unlocked)
+
+    def request_save(self, signal):
         try:
             settings = V34Params(**{key: control.value() for key, control in self.values.items()},
                                  rule_enabled=tuple(enabled.isChecked() for enabled, _ in self.rules),
@@ -85,4 +108,4 @@ class ExperimentPanel(QWidget):
         except ValueError as exc:
             QMessageBox.warning(self, "试验参数无效", str(exc))
             return
-        self.save_requested.emit(profile)
+        signal.emit(profile)

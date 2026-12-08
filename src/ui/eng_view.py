@@ -9,6 +9,7 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDoubleSpinBox, QF
 from src.algo.fft_asd import SAMPLE_RATE
 from src.algo.nmb1140_fault import markers
 from src.algo.v34_engine import COMB, EXCLUDED, HIGH_A, HIGH_B, ODD, ULTRA
+from src.algo.v34_params import FROZEN_V34
 from src.algo.spectrum_csv import read_spectrum
 from src.daq.base_driver import ac_signal
 from .prod_view import fill_table, frame, label, table
@@ -77,7 +78,8 @@ class EngineeringView(QWidget):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         quant = self.tab("量化详情")
-        quant.addWidget(label("V3.4 六维倍率   ·   NG ≥ 1.05×", "heading"))
+        self.rule_heading = label("V3.4 六维倍率   ·   NG ≥ 1.05×", "heading")
+        quant.addWidget(self.rule_heading)
         self.bars = []
         for title in ("R1  奇次阶调制", "R2  中高频啸叫", "R3  高频谐振 A", "R4  高频谐振 B",
                       "R5  超声边带", "R6  多阶梳状谱"):
@@ -246,7 +248,7 @@ class EngineeringView(QWidget):
 
     def update_capture(self, capture, result, *, saved_metrics=None):
         self.last = capture, result
-        self.capture_metrics = result.metrics() if result is not None else (saved_metrics or {})
+        self.capture_metrics = {**(result.metrics() if result is not None else {}), **(saved_metrics or {})}
         self.zoom.setEnabled(capture.archived_waveform is None)
         if capture.archived_waveform is not None:
             self.zoom.setChecked(False)
@@ -256,11 +258,14 @@ class EngineeringView(QWidget):
         self.reset_frequency_range = True
         self.redraw_frequency()
         values = self.capture_metrics
+        threshold = values.get("production_ng_threshold", FROZEN_V34.sev_ng_threshold)
+        self.rule_heading.setText(f"V3.4 六维倍率   ·   NG ≥ {threshold:g}×")
         for i, b in enumerate(self.bars, 1):
             score = values.get(f"R{i}")
-            b.setValue(min(150, int(score*100)) if score is not None else 0)
+            b.setMaximum(max(150, round(threshold * 100) + 20))
+            b.setValue(min(b.maximum(), int(score*100)) if score is not None else 0)
             b.setFormat(f"{score:.3f}×" if score is not None else "—")
-            color = "#f43f5e" if score is not None and score >= 1.05 else "#38bdf8"
+            color = "#f43f5e" if score is not None and score >= threshold else "#38bdf8"
             b.setStyleSheet(f"QProgressBar::chunk {{background:{color}}}")
         if "FU" in values:
             self.details.setText(f"FM {values['FM']:.2f}    FH {values['FH']:.2f}    FU {values['FU']:.2f}\n"

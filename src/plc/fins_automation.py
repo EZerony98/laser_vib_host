@@ -3,6 +3,7 @@ from dataclasses import dataclass, replace
 import sqlite3
 from threading import Event
 
+from src.algo.v34_params import FROZEN_V34, V34Params
 from src.storage.sqlite_repo import RunIdentity
 
 PC_START, PC_STOP, PC_DONE, PC_FAULT = (1, 2, 4, 8)
@@ -63,6 +64,7 @@ class Outcome:
     result: object = None
     message: str = ""
     run_id: int | None = None
+    params: V34Params = FROZEN_V34
 
 
 @dataclass(frozen=True)

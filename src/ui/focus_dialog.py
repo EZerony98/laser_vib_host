@@ -1,4 +1,4 @@
-from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PyQt6.QtWidgets import QDialog, QHBoxLayout, QLabel, QProgressBar, QPushButton, QVBoxLayout
 
 from src.algo.v34_params import FROZEN_V34
 
@@ -15,8 +15,17 @@ class FocusDialog(QDialog):
         values = QHBoxLayout()
         self.fm = QLabel("FM  —", objectName="heading")
         self.fh = QLabel("FH  —", objectName="heading")
-        values.addWidget(self.fm)
-        values.addWidget(self.fh)
+        self.bars = []
+        for value in (self.fm, self.fh):
+            column = QVBoxLayout()
+            column.addWidget(value)
+            bar = QProgressBar(textVisible=False)
+            bar.setRange(0, 100)
+            bar.setValue(0)
+            bar.setFixedHeight(8)
+            column.addWidget(bar)
+            values.addLayout(column)
+            self.bars.append(bar)
         layout.addLayout(values)
         self.status = QLabel("待机", wordWrap=True)
         layout.addWidget(self.status)
@@ -42,11 +51,12 @@ class FocusDialog(QDialog):
         if not running:
             self.fm.setText("FM  —")
             self.fh.setText("FH  —")
+            for bar in self.bars:
+                bar.setValue(0)
 
-    def update_reading(self, fm, fh):
+    def update_reading(self, fm, fh, params=FROZEN_V34):
         self.fm.setText(f"FM  {fm:.2f}")
         self.fh.setText(f"FH  {fh:.2f}")
-        params = FROZEN_V34
         if fm < params.fm_loss_hard or max(fm, fh) >= params.floor_saturation_max:
             message, color = "无回光或饱和", "#fb7185"
         elif fm < params.fm_loss_soft or fh >= params.fh_speckle_threshold:
@@ -55,4 +65,7 @@ class FocusDialog(QDialog):
             message, color = "FH 偏高", "#fbbf24"
         else:
             message, color = "回光平稳", "#34d399"
+        for bar, value in zip(self.bars, (fm, fh), strict=True):
+            bar.setValue(min(100, round(100 * value / params.floor_saturation_max)))
+            bar.setStyleSheet(f"QProgressBar::chunk {{background:{color}}}")
         self.set_status(f"● {message} · 3 秒滚动窗口", color)

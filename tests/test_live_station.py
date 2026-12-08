@@ -18,6 +18,7 @@ import yaml
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from src.algo.spectrum_csv import read_spectrum
+from src.algo.v34_params import ExperimentProfile, FROZEN_V34, V34Params
 from src.daq.base_driver import Capture
 from src.daq.t7_driver import T7Driver, device_settings
 from src.plc.fins_automation import (AutoSetup, Automation, LegacyFins, Outcome, PlcState, PC_START,
@@ -291,6 +292,35 @@ class FinsAutomationTest(unittest.TestCase):
         self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 0), ("pc_command_word", PC_DONE)])
         self.assertEqual([result[2].output for result in self.results], ["RET", "RET", "NG"])
 
+    def test_configured_speckle_alarm_stays_at_plc_position_then_pass_can_complete(self):
+        spectrum = read_spectrum(materialize(self.repo.path.parent, "speckle"))
+        driver = SimpleNamespace(acquire=Mock(return_value=Capture("AIN3", spectrum)))
+        self.step(position=2)
+        before = self.writes.copy()
+        for policy, output in (("RET_ALARM", "RET"), ("PASS_BY_SEV", "OK")):
+            params = V34Params(speckle_retry_fail_policy=policy)
+            cancel = self.cancels[-1]
+            with patch.object(cancel, "wait", return_value=False):
+                self.jobs[-1].set_result(measure(driver, SETTINGS["algorithm_v34"], cancel,
+                                                monotonic() + 8.5, params=params))
+            start = 3 if output == "RET" else 10
+            self.step(position=2, time=start)
+            row = self.repo.rows(limit=1)[0]
+            metrics = json.loads(row["metrics"])
+            self.assertEqual(row["output"], output)
+            self.assertEqual(row["attempts"], 2)
+            self.assertEqual(metrics["result_category"], "measurement_error")
+            self.assertEqual(metrics["production_profile"], params.revision())
+            self.assertEqual(V34Params(**json.loads(metrics["production_settings"])), params)
+            if output == "RET":
+                self.assertEqual(self.writes, before)
+                self.assertEqual(self.repo.open_batch(101).pending, 2)
+                self.step(position=2, time=4)
+            else:
+                self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 4), ("pc_command_word", PC_DONE)])
+                self.assertIn("高散斑放行", metrics["result_reason"])
+                self.assertEqual(self.repo.shift_stats()[-1]["speckle_pass"], 1)
+
     def test_restart_with_plc_one_position_ahead_sends_no_commands(self):
         self.step(position=1)
         self.auto = Automation(self.io, SETTINGS["plc_fins"], self.submit, self.report, self.records)
@@ -465,8 +495,7 @@ class LiveWindowTest(unittest.TestCase):
     def test_focus_uses_t7_exclusively_and_never_creates_a_record(self):
         from contextlib import contextmanager
         from PyQt6.QtCore import QEventLoop, QTimer
-        from PyQt6.QtWidgets import QApplication
-        from src.algo.v34_params import ExperimentProfile
+        from PyQt6.QtWidgets import QApplication, QMessageBox
         from src.ui.main_window import MainWindow
         from src.workers.live_station import LiveStation
 
@@ -492,6 +521,9 @@ class LiveWindowTest(unittest.TestCase):
             def probe(self):
                 return "T7 test"
 
+            def acquire(self, **_):
+                return Capture("LabJack test", speckle, calibration=self.calibration)
+
             @contextmanager
             def stream(self, *, cancel, on_samples):
                 def windows():
@@ -510,6 +542,7 @@ class LiveWindowTest(unittest.TestCase):
 
         with TemporaryDirectory() as folder:
             sample = read_spectrum(materialize(folder, "clean"))
+            speckle = read_spectrum(materialize(folder, "speckle"))
             window = MainWindow(ROOT, SETTINGS, Path(folder) / "test.db", live_factory=factory)
             window.experiment_path = Path(folder) / "v34_params.json"
             readings = []
@@ -536,15 +569,40 @@ class LiveWindowTest(unittest.TestCase):
             try:
                 with patch.dict(os.environ, {"SPECTRUM_ENGINEERING_PASSWORD": "fixture-password"}), \
                         patch("src.ui.main_window.QInputDialog.getText", return_value=("wrong", True)) as prompt, \
-                        patch("src.ui.main_window.QMessageBox.warning"):
+                        patch("src.ui.main_window.QMessageBox.warning"), \
+                        patch("src.ui.main_window.QMessageBox.information"), \
+                        patch("src.ui.main_window.QMessageBox.question",
+                              return_value=QMessageBox.StandardButton.Yes) as confirm:
                     loop.exec()
                     prompt.assert_not_called()
-                    trial = ExperimentProfile(enabled=True)
+                    trial = ExperimentProfile(enabled=True,
+                                              params=V34Params(fh_comp_k=.15, speckle_retry_fail_policy="PASS_BY_SEV"))
+                    with patch.dict(os.environ, {"SPECTRUM_ENGINEERING_PASSWORD": ""}):
+                        window.save_experiment_profile(trial)
+                    self.assertFalse(window.experiment_path.exists())
+                    prompt.assert_not_called()
                     window.save_experiment_profile(trial)
                     self.assertFalse(window.experiment_path.exists())
                     prompt.return_value = ("fixture-password", True)
                     window.save_experiment_profile(trial)
                     self.assertEqual(ExperimentProfile.load(window.experiment_path), trial)
+                    self.assertEqual(window.live.records.experiment.production_params, FROZEN_V34)
+                    window.manual_active = True
+                    window.activate_production_profile(trial)
+                    window.manual_active = False
+                    confirm.assert_not_called()
+                    window.activate_production_profile(trial)
+                    self.assertEqual(window.live.records.experiment.production_params, trial.params)
+                    self.assertEqual(ExperimentProfile.load(window.experiment_path).production_params, trial.params)
+                    outcome = window.live.measure(Event(), monotonic() + 8.5)
+                    self.assertEqual((outcome.output, outcome.params), ("OK", trial.params))
+                    window.save_experiment_profile(ExperimentProfile())
+                    self.assertEqual(window.live.records.experiment.production_params, trial.params)
+                    window.restore_factory_profile()
+                    self.assertEqual(ExperimentProfile.load(window.experiment_path), ExperimentProfile())
+                    self.assertEqual(window.live.measure(Event(), monotonic() + 8.5).output, "NG")
+                    window.toggle_engineering(False)
+                    self.assertFalse(window.engineering_unlocked)
                 self.assertEqual(states, [(True, False, False)])
                 self.assertEqual(readings, [(0.0, 0.0, "托盘 33 · 点位 4")])
                 self.assertTrue(stopped.is_set())

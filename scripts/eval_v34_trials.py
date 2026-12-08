@@ -14,16 +14,21 @@ def read_csv(path, required):
     raise ValueError(f"{path} 缺少必要列：{', '.join(sorted(required))}")
 
 
-def compare(records, labels, envelope_threshold=None):
+def truth_by_sn(labels):
     truth = {}
     for row in labels:
         serial, verified = row["产品SN"].strip(), row["复核结果"].strip().upper()
         if not serial or verified not in {"OK", "NG"} or truth.get(serial, verified) != verified:
             raise ValueError("复核表须包含产品 SN 与一致的 OK/NG 标签")
         truth[serial] = verified
+    return truth
+
+
+def compare(records, labels, envelope_threshold=None):
+    truth = truth_by_sn(labels)
 
     valid = {"OK", "NG", "RET"}
-    trials = [("参数试验", "trial_result"), ("去毛刺试验", "clean_result")]
+    trials = [("参数试验", "trial_result"), ("去毛刺试验", "clean_result"), ("FH 补偿 k=0.15", "fh015_result")]
     if envelope_threshold is not None:
         if not isfinite(envelope_threshold) or envelope_threshold <= 0:
             raise ValueError("包络离线门限须是正数")
@@ -37,7 +42,9 @@ def compare(records, labels, envelope_threshold=None):
                        if row.get("试验参数版本") == version and row["产品SN"].strip() in truth
                        and row.get("判定") in valid and row.get(column) in valid]
             if matched:
-                yield version, name, "生产 V3.4", *score(matched, "判定")
+                yield version, name, "正式判定", *score(matched, "判定")
+                if all(row.get("frozen_result") in valid for row, _ in matched):
+                    yield version, name, "出厂冻结 V3.4", *score(matched, "frozen_result")
                 yield version, name, name, *score(matched, column)
 
 

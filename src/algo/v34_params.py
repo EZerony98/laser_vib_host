@@ -59,23 +59,34 @@ class V34Params:
         object.__setattr__(self, "rule_enabled", switches)
         object.__setattr__(self, "rule_scale", tuple(map(float, scales)))
 
+    def snapshot(self):
+        return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def revision(self):
+        if self == FROZEN_V34:
+            return PRODUCTION_PROFILE
+        digest = sha256(self.snapshot().encode()).hexdigest()[:12]
+        return f"V3.4-Custom(FH={self.fh_speckle_threshold:g},k={self.fh_comp_k:g})-{digest}"
+
 
 FROZEN_V34 = V34Params()
 PRODUCTION_PROFILE = "V3.4-Default"
+TRIAL_V34 = V34Params(speckle_retry_fail_policy="PASS_BY_SEV")
 
 
 @dataclass(frozen=True)
 class ExperimentProfile:
     enabled: bool = False
-    enable_despeckle: bool = True
+    enable_despeckle: bool = False
     enable_envelope: bool = True
-    params: V34Params = FROZEN_V34
+    params: V34Params = TRIAL_V34
+    production_params: V34Params = FROZEN_V34
 
     def __post_init__(self):
         if not all(type(flag) is bool for flag in (self.enabled, self.enable_despeckle, self.enable_envelope)):
             raise ValueError("试验开关必须为布尔值")
-        if not isinstance(self.params, V34Params):
-            raise ValueError("试验参数无效")
+        if not isinstance(self.params, V34Params) or not isinstance(self.production_params, V34Params):
+            raise ValueError("V3.4 判定参数无效")
 
     @classmethod
     def load(cls, path):
@@ -84,11 +95,17 @@ class ExperimentProfile:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict):
             raise ValueError("试验配置必须为 JSON 对象")
-        params = V34Params(**data.pop("params", {}))
-        return cls(params=params, **data)
+        params = V34Params(**data.pop("params")) if "params" in data else TRIAL_V34
+        production_params = V34Params(**data.pop("production_params", {}))
+        return cls(params=params, production_params=production_params, **data)
 
     def snapshot(self):
         return json.dumps(asdict(self), sort_keys=True, separators=(",", ":"), allow_nan=False)
 
+    def trial_snapshot(self):
+        settings = asdict(self)
+        settings.pop("production_params")
+        return json.dumps(settings, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
     def revision(self):
-        return "V3.4-Lab-" + sha256(self.snapshot().encode()).hexdigest()[:12]
+        return "V3.4-Lab-" + sha256(("2:" + self.trial_snapshot()).encode()).hexdigest()[:12]

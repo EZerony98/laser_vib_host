@@ -6,14 +6,15 @@ import unittest
 
 import numpy as np
 
+from scripts.eval_npz_antispeckle import METHODS, replay, summarize
 from scripts.eval_v34_trials import compare
-from src.algo.antispeckle import despeckle_mad, envelope_metrics, trial_disposition
+from src.algo.antispeckle import despeckle_mad, envelope_metrics
 from src.algo.fft_asd import SAMPLE_RATE, SAMPLES, Calibration, from_voltage
 from src.algo.spectrum_csv import read_spectrum
 from src.algo.v34_engine import Zone, evaluate, spectral_floors
-from src.algo.v34_params import ExperimentProfile, V34Params
+from src.algo.v34_params import ExperimentProfile, FROZEN_V34, V34Params
 from src.daq.base_driver import Capture
-from src.plc.decisions import recorded_category
+from src.plc.decisions import disposition, recorded_category
 from src.plc.fins_automation import Outcome
 from src.storage.sqlite_repo import Repository, RunIdentity
 from src.storage.station_records import StationRecords
@@ -26,11 +27,16 @@ class ExperimentTest(unittest.TestCase):
     def test_profile_roundtrip_revision_and_cross_field_validation(self):
         base = ExperimentProfile()
         profile = ExperimentProfile(enabled=True, params=V34Params(fh_comp_k=0.15))
+        self.assertFalse(base.enable_despeckle)
+        self.assertEqual(base.params.speckle_retry_fail_policy, "PASS_BY_SEV")
+        self.assertEqual(base.production_params.speckle_retry_fail_policy, "FORCE_NG")
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "v34_params.json"
             self.assertEqual(ExperimentProfile.load(path), base)
             path.write_text(profile.snapshot())
             restored = ExperimentProfile.load(path)
+            path.write_text(profile.trial_snapshot())
+            self.assertEqual(ExperimentProfile.load(path).production_params, FROZEN_V34)
         self.assertEqual(restored, profile)
         self.assertEqual(restored.revision(), profile.revision())
         self.assertNotEqual(restored.revision(), base.revision())
@@ -47,8 +53,8 @@ class ExperimentTest(unittest.TestCase):
         self.assertEqual(recorded_category("NG", baseline.metrics()), "measurement_error")
         for policy, expected in (("FORCE_NG", "NG"), ("PASS_BY_SEV", "OK"), ("RET_ALARM", "RET")):
             settings = V34Params(speckle_retry_fail_policy=policy)
-            self.assertEqual(trial_disposition(baseline, 2, settings), expected)
-            self.assertEqual(trial_disposition(baseline, 1, settings), "RET")
+            self.assertEqual(disposition(baseline, 2, settings)[0], expected)
+            self.assertEqual(disposition(baseline, 1, settings)[0], "RET")
         settings = V34Params(fh_comp_k=.15, rule_scale=(1, 2, 1, 1, 1, 1),
                              rule_enabled=(True, True, False, True, True, True))
         adjusted = evaluate(spectrum, settings)
@@ -79,6 +85,28 @@ class ExperimentTest(unittest.TestCase):
         self.assertGreater(result["Env_BPFO"], 2 * max(result["Env_BPFI"], result["Env_BSF"]))
         self.assertEqual(result["Env_Max"], result["Env_BPFO"])
 
+    def test_offline_replay_compares_existing_npz_with_truth(self):
+        time = np.arange(SAMPLES) / SAMPLE_RATE
+        signal = 0.1 * np.sin(2 * np.pi * 300 * time)
+        signal += np.random.default_rng(7).normal(scale=.002, size=SAMPLES)
+        signal[1000:1003] += 2
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sample.npz"
+            np.savez_compressed(path, volts=signal.astype(np.float32), sn="SN1",
+                                calibration='{"calibration_gain":1.2}', attempts=2)
+            row = replay(path, None, 1, None)
+            self.assertEqual(row["采集次数"], 2)
+            self.assertEqual(row["替换采样点数"], 3)
+            self.assertGreater(row["FH原始"], row["FH去毛刺"])
+            self.assertEqual(row[METHODS[-1]], "")
+            summary = list(summarize([row], {"SN1": "OK"}, None))
+            self.assertEqual([item["人工复核OK"] for item in summary], [1, 1, 1, 0])
+            self.assertEqual(summary[2]["FH降幅中位数"], "0.00%")
+            self.assertEqual(summary[3]["OK误报率"], "")
+            rated = replay(path, None, 1, row["Env_Max"] / 2)
+            self.assertEqual(rated[METHODS[-1]], "NG")
+            self.assertEqual(list(summarize([rated], {"SN1": "NG"}, 1))[-1]["NG检出率"], "100.00%")
+
     def test_focus_rolls_fixed_length_and_uses_production_floors(self):
         tick, readings = [0.0], []
         calibration = Calibration()
@@ -99,7 +127,7 @@ class ExperimentTest(unittest.TestCase):
             repo = Repository(root / "live.db")
             records = StationRecords(repo, root, {"export_dir": "exports"})
             try:
-                records.experiment = ExperimentProfile(enabled=True,
+                records.experiment = ExperimentProfile(enabled=True, enable_despeckle=True,
                     params=V34Params(speckle_retry_fail_policy="PASS_BY_SEV"))
                 spec = read_spectrum(materialize(root, "speckle"))
                 capture = Capture("测试", spec, np.zeros(SAMPLES), Calibration())
@@ -113,6 +141,8 @@ class ExperimentTest(unittest.TestCase):
                 self.assertEqual(metrics["trial_result"], "OK")
                 self.assertEqual(metrics["trial_status"], "完成")
                 self.assertIn("Env_Max", metrics)
+                self.assertEqual(metrics["frozen_result"], "NG")
+                self.assertIn("fh015_result", metrics)
                 product = {"tray_slot": 1, "tray_cycle_id": "cycle", "tray_id": "3", "product_sn": "SN001"}
                 payload = result_payload(RunIdentity(serial="SN001"), product, Outcome("NG", 2), metrics, "ST")
                 self.assertFalse(payload["spectrum_passed"])

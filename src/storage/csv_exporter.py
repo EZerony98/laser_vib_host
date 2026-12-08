@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from src.algo.fft_asd import BINS, SAMPLE_RATE
+from src.algo.v34_params import PRODUCTION_PROFILE
 from src.daq.base_driver import ArchivedWaveform, ac_signal
 from src.plc.decisions import CATEGORY_LABELS, recorded_category
 
@@ -14,14 +15,17 @@ METRICS = ("RMS", "Vpp", "时域单位", "Sev_34", "F1X", "FM", "FH", "FU", "A30
 WAVEFORM_INTERVAL_SECONDS = 0.01
 REPORT_FIELDS = {
     "result_category": "结果分类", "result_reason": "分类原因", "production_profile": "生产参数版本",
+    "production_settings": "生产参数摘要",
     "trial_profile": "试验参数版本", "trial_settings": "试验参数", "trial_status": "试验状态",
 }
 TRIAL_METRICS = ("trial_zone", "trial_sev", "trial_result", "clean_zone", "clean_result",
-                 "FM_clean", "FH_clean", "Sev_clean", "spikes_replaced", "Env_BPFO", "Env_BPFI", "Env_BSF", "Env_Max")
+                 "FM_clean", "FH_clean", "Sev_clean", "spikes_replaced", "Env_BPFO", "Env_BPFI", "Env_BSF", "Env_Max",
+                 "frozen_result", "fh015_sev", "fh015_result")
 
 
 def report_values(row, metrics):
-    values = {**metrics, "result_category": CATEGORY_LABELS[recorded_category(row["output"], metrics)]}
+    values = {"production_profile": PRODUCTION_PROFILE, **metrics,
+              "result_category": CATEGORY_LABELS[recorded_category(row["output"], metrics)]}
     return tuple(values.get(key, "") for key in (*REPORT_FIELDS, *TRIAL_METRICS))
 
 

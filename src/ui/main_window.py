@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime
 from hmac import compare_digest
 import json
@@ -17,7 +18,7 @@ from src.algo.fft_asd import Calibration
 from src.algo.nmb1140_fault import Baseline
 from src.algo.spectrum_csv import write_compact_spectrum_csv, write_spectrum_csv
 from src.algo.v34_engine import evaluate
-from src.algo.v34_params import ExperimentProfile
+from src.algo.v34_params import ExperimentProfile, SPECKLE_POLICIES, V34Params
 from src.daq.t7_driver import device_settings
 from src.plc.fins_automation import AutoSetup
 from src.storage.csv_exporter import write_records, write_snapshot
@@ -54,11 +55,12 @@ class MainWindow(QMainWindow):
         self.live = live_factory(config, daq, calibration, self.records, self)
         self.closing = self.manual_active = self.manual_stopping = False
         self.focus_active = False
+        self.engineering_unlocked = False
         self.experiment_path = self.root / "config/v34_params.json"
         try:
             self.records.experiment = ExperimentProfile.load(self.experiment_path)
         except (OSError, ValueError, TypeError) as exc:
-            LOGGER.warning("试验配置无效，旁路试验保持关闭：%s", exc)
+            LOGGER.warning("判定配置无效，使用出厂 V3.4 参数：%s", exc)
         self.manual_tray_edited = False
         self.live_state = None
         self.view_batch = None
@@ -149,8 +151,9 @@ class MainWindow(QMainWindow):
         split.setHandleWidth(8)
         self.eng = EngineeringView(calibration, baseline, daq)
         self.experiment_panel = ExperimentPanel(self.records.experiment)
-        self.eng.tabs.insertTab(self.eng.tabs.count() - 1, self.experiment_panel, "试验参数")
-        self.eng.tabs.setTabVisible(self.eng.tabs.count() - 1, False)
+        self.eng.tabs.addTab(self.experiment_panel, "判定参数")
+        self.calibration_tab = self.eng.tabs.indexOf(self.eng.save_calibration_button.parentWidget())
+        self.eng.tabs.setTabVisible(self.calibration_tab, False)
         self.eng.tabs.hide()
         split.addWidget(self.eng)
         self.prod = ProductionView()
@@ -199,6 +202,9 @@ class MainWindow(QMainWindow):
         self.live.focus_reading.connect(self.show_focus_reading)
         self.live.focus_stopped.connect(self.focus_finished)
         self.experiment_panel.save_requested.connect(self.save_experiment_profile)
+        self.experiment_panel.activate_requested.connect(self.activate_production_profile)
+        self.experiment_panel.reset_requested.connect(self.restore_factory_profile)
+        self.experiment_panel.unlock_requested.connect(self.engineering_authorized)
         self.live.preview.connect(self.update_preview)
         self.live.retrying.connect(self.show_retry)
         self.refresh()
@@ -344,15 +350,18 @@ class MainWindow(QMainWindow):
 
     def toggle_engineering(self, enabled):
         if not enabled:
-            self.eng.tabs.setTabVisible(self.eng.tabs.count() - 1, False)
+            self.engineering_unlocked = False
+            self.eng.tabs.setTabVisible(self.calibration_tab, False)
+            self.experiment_panel.apply_profile(self.records.experiment)
         self.eng.tabs.setVisible(enabled)
+        self.update_controls()
 
     def open_settings(self):
+        if not self.engineering_authorized():
+            return
         self.engineering_button.setChecked(True)
         self.toggle_engineering(True)
-        index = self.eng.tabs.count() - 1
-        self.eng.tabs.setTabVisible(index, True)
-        self.eng.tabs.setCurrentIndex(index)
+        self.eng.tabs.setCurrentIndex(self.calibration_tab)
 
     def open_focus(self):
         if self.automatic_active or self.manual_active:
@@ -386,33 +395,62 @@ class MainWindow(QMainWindow):
 
     def show_focus_reading(self, fm, fh):
         if self.focus_active:
-            self.focus_dialog.update_reading(fm, fh)
+            self.focus_dialog.update_reading(fm, fh, self.records.experiment.production_params)
 
     def engineering_authorized(self):
+        if not self.configuration_idle():
+            QMessageBox.information(self, "采集中", "请先停止采集或退出自动化，再修改工艺设置。")
+            return False
+        if self.engineering_unlocked:
+            return True
         password = os.getenv("SPECTRUM_ENGINEERING_PASSWORD", "")
         if not password:
-            return True
+            QMessageBox.warning(self, "工艺设置", "请先在工控机配置 SPECTRUM_ENGINEERING_PASSWORD 工艺口令。")
+            return False
         supplied, confirmed = QInputDialog.getText(self, "工艺设置", "工艺口令", QLineEdit.EchoMode.Password)
         if confirmed and compare_digest(password.encode(), supplied.encode()):
+            self.engineering_unlocked = True
+            self.eng.tabs.setTabVisible(self.calibration_tab, True)
+            self.update_controls()
             return True
         if confirmed:
             QMessageBox.warning(self, "工艺设置", "工艺口令错误")
         return False
 
     def save_experiment_profile(self, profile):
-        if self.manual_active or self.automatic_active or self.focus_active or self.closing:
-            QMessageBox.information(self, "采集中", "请先停止采集或退出自动化后保存试验配置。")
-            return
         if not self.engineering_authorized():
             return
+        self.save_v34_profile(replace(profile, production_params=self.records.experiment.production_params))
+
+    def activate_production_profile(self, profile):
+        if not self.engineering_authorized():
+            return
+        params = profile.params
+        policy = SPECKLE_POLICIES[params.speckle_retry_fail_policy]
+        message = f"确认从下一次测试应用 {params.revision()}？\n复测仍高散斑时：{policy}。"
+        if params.speckle_retry_fail_policy == "RET_ALARM":
+            message += "\nRET 保持 PLC 原点位，等待重测，直到得到终结判定。"
+        if QMessageBox.question(self, "启用生产判定参数", message,
+                                defaultButton=QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.save_v34_profile(replace(profile, production_params=params))
+
+    def restore_factory_profile(self):
+        if not self.engineering_authorized():
+            return
+        if QMessageBox.question(self, "恢复出厂冻结值", "恢复生产 V3.4 冻结参数并关闭旁路试验？",
+                                defaultButton=QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+            self.save_v34_profile(ExperimentProfile())
+
+    def save_v34_profile(self, profile):
         try:
             self.write_json(self.experiment_path, json.loads(profile.snapshot()))
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "试验配置保存失败", str(exc))
+            QMessageBox.warning(self, "判定配置保存失败", str(exc))
             return
         self.records.experiment = profile
         self.experiment_panel.apply_profile(profile)
-        self.append_log(f"旁路试验 · {profile.revision() if profile.enabled else '已关闭'}")
+        self.append_log(f"生产参数 · {profile.production_params.revision()} · "
+                        f"旁路试验 · {profile.revision() if profile.enabled else '已关闭'}")
 
     def show_help(self):
         QMessageBox.information(
@@ -422,13 +460,10 @@ class MainWindow(QMainWindow):
             "每次测试的数据按 SN 自动保存，勾选后长期保存精简时域和 FFT。\n"
             "自动保存和手动导出的时域均为 3 秒 300 点。\n"
             "自动化中光路异常、未启转或偏速、临界预警、高散斑会按条件原位重测。"
-            "重测后仍异常时记录 NG，由 PLC 确认后继续下一点。\n"
+            "重测后按当前判定参数处置。结果为 RET 时继续等待原点位重测。\n"
             "双击记录可查看已保存的波形和频谱。")
 
     def save_calibration(self, values):
-        if self.manual_active or self.automatic_active or self.focus_active:
-            QMessageBox.information(self, "采集中", "请停止手动采集或退出自动化后保存标定。")
-            return
         if not self.engineering_authorized():
             return
         try:
@@ -445,9 +480,12 @@ class MainWindow(QMainWindow):
     def automatic_active(self):
         return self.live.auto_setup is not None or bool(self.live_state and self.live_state.armed)
 
+    def configuration_idle(self):
+        return not (self.manual_active or self.focus_active or self.automatic_active or self.closing)
+
     def update_controls(self):
         auto = self.automatic_active
-        idle = not (self.manual_active or self.focus_active or auto or self.closing)
+        idle = self.configuration_idle()
         state = self.live_state
         plc = state.plc if state else None
         t7_ready = state is not None and state.device_ready
@@ -463,8 +501,8 @@ class MainWindow(QMainWindow):
         for widget in (self.choose_product_button, self.edit_product_button, self.operator_input, self.tray_input,
                        self.serial_input, self.archive_spectrum, self.settings_button, self.prod.log, self.eng.records):
             widget.setEnabled(idle)
-        self.eng.save_calibration_button.setEnabled(idle)
-        self.experiment_panel.setEnabled(idle)
+        self.eng.save_calibration_button.setEnabled(idle and self.engineering_unlocked)
+        self.experiment_panel.set_access(idle=idle, unlocked=self.engineering_unlocked)
         self.mapping_setup_button.setEnabled(idle and self.traceability is not None)
         self.save_records_button.setEnabled(idle and bool(self.recent))
         self.clear_records_button.setEnabled(idle and bool(self.recent or self.tray_input.text().strip()))
@@ -607,7 +645,8 @@ class MainWindow(QMainWindow):
     def show_outcome(self, source, detail, outcome):
         row = self.repo.run(outcome.run_id) if outcome.run_id is not None else None
         if outcome.result is not None:
-            self.eng.update_capture(outcome.capture, outcome.result)
+            self.eng.update_capture(outcome.capture, outcome.result,
+                                    saved_metrics=json.loads(row["metrics"]) if row else None)
             self.capture_row = row
         self.prod.show_result(outcome, detail)
         self.append_log(f"{outcome.output} · {source} · {outcome.attempts} 次采集 · {detail}")
@@ -661,8 +700,11 @@ class MainWindow(QMainWindow):
             if capture is None:
                 self.statusBar().showMessage("这条记录没有保存原始数据", 5000)
                 return
-            result = None if capture.compact_spectrum else evaluate(capture.spectrum)
-            self.eng.update_capture(capture, result, saved_metrics=json.loads(row["metrics"]))
+            metrics = json.loads(row["metrics"])
+            settings = metrics.get("production_settings")
+            params = V34Params(**json.loads(settings)) if settings else V34Params()
+            result = None if capture.compact_spectrum else evaluate(capture.spectrum, params)
+            self.eng.update_capture(capture, result, saved_metrics=metrics)
             self.capture_row = row
             self.update_controls()
             self.statusBar().showMessage(f"历史记录 · {row['source']}", 5000)

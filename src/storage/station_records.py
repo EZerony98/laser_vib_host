@@ -10,9 +10,9 @@ import sqlite3
 import numpy as np
 
 from src.algo.antispeckle import evaluate_experiment
-from src.algo.v34_params import ExperimentProfile, PRODUCTION_PROFILE
+from src.algo.v34_params import ExperimentProfile
 from src.daq.base_driver import ac_signal
-from src.plc.decisions import REASONS, result_category
+from src.plc.decisions import REASONS, SPECKLE_PASS, result_category
 from .csv_exporter import write_record_csv
 from .sqlite_repo import RunIdentity
 from .traceability import result_payload
@@ -90,12 +90,17 @@ class StationRecords:
         detail, metrics = outcome.message, {}
         if outcome.result is not None:
             result = outcome.result
-            thresholds = [f"R{i} {score:.2f}×" for i, score in enumerate(result.rules, 1) if score >= 1]
+            thresholds = [f"R{i} {score:.2f}×" for i, score in enumerate(result.rules, 1)
+                          if score >= outcome.params.sev_ng_threshold]
             detail = " · ".join(filter(None, (REASONS[result.zone], *thresholds, detail)))
             metrics = result.metrics()
         zone = outcome.result.zone if outcome.result is not None else None
-        metrics.update(production_profile=PRODUCTION_PROFILE, result_category=result_category(outcome.output, zone),
-                       result_reason=REASONS[zone] if zone is not None else outcome.message)
+        reason = REASONS[zone] if zone is not None else outcome.message
+        if outcome.message == SPECKLE_PASS:
+            reason = SPECKLE_PASS
+        metrics.update(production_profile=outcome.params.revision(), production_settings=outcome.params.snapshot(),
+                       production_ng_threshold=outcome.params.sev_ng_threshold,
+                       result_category=result_category(outcome.output, zone), result_reason=reason)
         if zone is not None:
             metrics["v34_zone"] = zone.value
         if not serial:
@@ -116,7 +121,7 @@ class StationRecords:
         can_observe = False
         if experiment.enabled and capture is not None and outcome.result is not None:
             can_observe = self.experiment_job is None or self.experiment_job.done()
-            metrics.update(trial_profile=experiment.revision(), trial_settings=experiment.snapshot(),
+            metrics.update(trial_profile=experiment.revision(), trial_settings=experiment.trial_snapshot(),
                            trial_status="待计算" if can_observe else "后台忙，已跳过")
         run_id = self.repo.save(
             source, outcome.output, outcome.attempts, detail, metrics, capture if archive else None,
@@ -137,7 +142,8 @@ class StationRecords:
 
     def observe(self, run_id, outcome, profile):
         try:
-            metrics = evaluate_experiment(outcome.capture, outcome.attempts, profile, outcome.result)
+            metrics = evaluate_experiment(outcome.capture, outcome.attempts, profile, outcome.result,
+                                          reference_params=outcome.params)
             metrics["trial_status"] = "完成"
         except Exception:
             LOGGER.exception("试验计算失败 · 记录 %s", run_id)

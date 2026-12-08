@@ -10,9 +10,10 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from src.algo.fft_asd import SAMPLE_RATE, SAMPLES, from_voltage
 from src.algo.v34_engine import evaluate, spectral_floors
+from src.algo.v34_params import FROZEN_V34
 from src.daq.base_driver import ac_signal
 from src.daq.t7_driver import T7Driver
-from src.plc.decisions import REASONS, RESULT_OUTPUTS, retry_delay_ms
+from src.plc.decisions import REASONS, disposition, retry_delay_ms
 from src.plc.fins_automation import AutoSetup, Automation, LegacyFins, Outcome, PlcState
 from src.plc.fins_udp import FinsUdpClient
 from src.storage.sqlite_repo import RunIdentity
@@ -21,12 +22,12 @@ from .manual_acquisition import collect
 LOGGER = logging.getLogger(__name__)
 
 
-def measure(driver, algorithm, cancel, deadline, *, on_samples=None, on_retry=None):
+def measure(driver, algorithm, cancel, deadline, *, params=FROZEN_V34, on_samples=None, on_retry=None):
     for attempt in (1, 2):
         try:
             T7Driver.check_deadline(cancel, deadline)
             capture = driver.acquire(cancel=cancel, deadline=deadline, on_samples=on_samples)
-            result = evaluate(capture.spectrum)
+            result = evaluate(capture.spectrum, params)
             T7Driver.check_deadline(cancel, deadline)
             delay = retry_delay_ms(result.zone, algorithm)
             if attempt == 1 and delay:
@@ -36,12 +37,9 @@ def measure(driver, algorithm, cancel, deadline, *, on_samples=None, on_retry=No
                     raise InterruptedError("补采已取消")
                 continue
         except Exception as exc:
-            return Outcome("RET", attempt, message=str(exc))
-        output = RESULT_OUTPUTS.get(result.zone)
-        if output is not None:
-            return Outcome(output, attempt, capture, result)
-        reason = "原位重测后仍异常，自动判 NG" if attempt == 2 else "自动补采已关闭，测量异常判 NG"
-        return Outcome("NG", attempt, capture, result, message=reason)
+            return Outcome("RET", attempt, message=str(exc), params=params)
+        output, reason = disposition(result, attempt, params, final=True)
+        return Outcome(output, attempt, capture, result, message=reason, params=params)
 
 
 @dataclass(frozen=True)
@@ -210,10 +208,11 @@ class LiveStation(QThread):
         return self.driver_factory(self.daq, self.calibration)
 
     def measure(self, cancel, deadline):
+        params = self.records.experiment.production_params
         try:
             driver = self.driver()
         except Exception as exc:
-            return Outcome("RET", 1, message=str(exc))
+            return Outcome("RET", 1, message=str(exc), params=params)
         preview = PreviewBuffer(driver.calibration, self.preview.emit)
 
         def retry(zone):
@@ -222,10 +221,11 @@ class LiveStation(QThread):
             self.retrying.emit(REASONS[zone])
 
         return measure(driver, self.config["algorithm_v34"], cancel, deadline,
-                       on_samples=preview.append, on_retry=retry)
+                       params=params, on_samples=preview.append, on_retry=retry)
 
     def record_manual(self, request):
         try:
+            params = self.records.experiment.production_params
             driver = self.driver()
 
             def publish(outcome):
@@ -234,7 +234,7 @@ class LiveStation(QThread):
                 self.manual_captured.emit(source, detail, replace(outcome, run_id=run_id))
 
             preview = PreviewBuffer(driver.calibration, self.preview.emit)
-            return collect(driver, request.cancel, publish, preview.append)
+            return collect(driver, request.cancel, publish, preview.append, params=params)
         except Exception as exc:
             return str(exc)
 

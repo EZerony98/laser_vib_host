@@ -365,6 +365,8 @@ class Repository:
                               (start.isoformat(),)).fetchall()
         counts = Counter(output for output, _, _ in rows)
         direct = sum(output == "OK" and attempts == 1 for output, attempts, _ in rows)
-        categories = Counter(recorded_category(output, json.loads(metrics)) for output, _, metrics in rows
-                             if output != "OK")
+        classified = [(output, recorded_category(output, json.loads(metrics))) for output, _, metrics in rows]
+        categories = Counter(category for _, category in classified)
+        categories["speckle_pass"] = sum(output == "OK" and category == "measurement_error"
+                                         for output, category in classified)
         return len(rows), counts["OK"], counts["NG"], direct, counts["RET"], categories

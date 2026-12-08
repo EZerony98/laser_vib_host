@@ -1,4 +1,5 @@
 from src.algo.v34_engine import Zone, classify
+from src.algo.v34_params import FROZEN_V34
 
 RETRIES = {
     Zone.LOSS: ("optical", 300), Zone.DEFOCUS: ("optical", 300),
@@ -6,6 +7,7 @@ RETRIES = {
     Zone.WARNING: ("warn090", 200), Zone.SPECKLE: ("speckle", 200),
 }
 RESULT_OUTPUTS = {Zone.OK: "OK", Zone.NG: "NG"}
+SPECKLE_PASS = "高散斑放行（按复测 Sev）"
 
 
 def retry_delay_ms(zone, config):
@@ -13,6 +15,23 @@ def retry_delay_ms(zone, config):
     if retry and config.get("auto_insitu_retest_on_" + retry[0], True):
         return retry[1]
     return 0
+
+
+def disposition(result, attempts, params=FROZEN_V34, *, final=False):
+    output = RESULT_OUTPUTS.get(result.zone)
+    if output is not None:
+        return output, ""
+    if attempts >= 2:
+        if result.zone == Zone.SPECKLE:
+            policy = params.speckle_retry_fail_policy
+            if policy == "PASS_BY_SEV":
+                return (("NG", "") if result.severity >= params.sev_ng_threshold else ("OK", SPECKLE_PASS))
+            if policy == "RET_ALARM":
+                return "RET", "复测仍高散斑，保持原点位待复核"
+        return "NG", "原位重测后仍异常，自动判 NG"
+    if final:
+        return "NG", "自动补采已关闭，测量异常判 NG"
+    return "RET", ""
 
 
 REASONS = {
@@ -32,14 +51,14 @@ CATEGORY_LABELS = {
 
 
 def result_category(output, zone=None):
-    if output == "OK":
-        return "pass"
     if zone == Zone.NG:
         return "bearing_limit"
     if zone == Zone.WARNING:
         return "borderline"
     if zone in (Zone.LOSS, Zone.DEFOCUS, Zone.SPEED, Zone.SPECKLE) or output == "RET":
         return "measurement_error"
+    if output == "OK":
+        return "pass"
     return "unknown"
 
 

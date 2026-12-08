@@ -95,7 +95,7 @@ class ProductionView(QWidget):
         self.shift.setText(f"当班 {total}   OK {ok}   NG {ng}   重测 {ret}   一次直通率 {ratio}")
         self.categories.setText(f"当班超限 {categories['bearing_limit']} · 测量异常 {categories['measurement_error']}"
                                 f" · 临界 {categories['borderline']}")
-        self.categories.setToolTip(f"含 NG 及重测记录 · 未分类 {categories['unknown']}")
+        self.categories.setToolTip(f"测量异常含高散斑放行 {categories['speckle_pass']} · 未分类 {categories['unknown']}")
         rows = []
         for row in records:
             metrics = json.loads(row["metrics"])

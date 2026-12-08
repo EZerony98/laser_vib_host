@@ -1,8 +1,15 @@
+from dataclasses import replace
+
 import numpy as np
 
+from src.plc.decisions import disposition
 from .fft_asd import Calibration, SAMPLE_RATE, SAMPLES, from_voltage
 from .nmb1140_fault import markers
-from .v34_engine import Zone, evaluate
+from .v34_engine import evaluate
+from .v34_params import FROZEN_V34
+
+
+FH_COMPARISON = replace(FROZEN_V34, fh_comp_k=0.15)
 
 
 def despeckle_mad(voltage):
@@ -56,29 +63,23 @@ def envelope_metrics(voltage, shaft_hz):
     return {**ratios, "Env_Max": max(ratios.values())}
 
 
-def trial_disposition(result, attempts, params):
-    if result.zone in (Zone.OK, Zone.NG):
-        return "OK" if result.zone == Zone.OK else "NG"
-    if attempts >= 2 and result.zone == Zone.SPECKLE:
-        policy = params.speckle_retry_fail_policy
-        if policy == "PASS_BY_SEV":
-            return "NG" if result.severity >= params.sev_ng_threshold else "OK"
-        return "NG" if policy == "FORCE_NG" else "RET"
-    return "NG" if attempts >= 2 else "RET"
-
-
-def evaluate_experiment(capture, attempts, profile, reference):
+def evaluate_experiment(capture, attempts, profile, reference, *, reference_params=FROZEN_V34):
     params = profile.params
     result = evaluate(capture.spectrum, params)
+    frozen = reference if reference_params == FROZEN_V34 else evaluate(capture.spectrum)
+    compensated = evaluate(capture.spectrum, FH_COMPARISON)
     metrics = {"trial_zone": result.zone.value, "trial_sev": result.severity,
-               "trial_result": trial_disposition(result, attempts, params)}
+               "trial_result": disposition(result, attempts, params)[0],
+               "frozen_result": disposition(frozen, attempts)[0],
+               "fh015_sev": compensated.severity,
+               "fh015_result": disposition(compensated, attempts, FH_COMPARISON)[0]}
     voltage = capture.voltage
     if voltage is not None and profile.enable_despeckle:
         voltage, count = despeckle_mad(voltage)
-        clean = evaluate(from_voltage(voltage, capture.calibration or Calibration()), params)
+        clean = evaluate(from_voltage(voltage, capture.calibration or Calibration()))
         metrics.update(FM_clean=clean.fm, FH_clean=clean.fh, Sev_clean=clean.severity,
-                       clean_zone=clean.zone.value, clean_result=trial_disposition(clean, attempts, params),
+                       clean_zone=clean.zone.value, clean_result=disposition(clean, attempts)[0],
                        spikes_replaced=count)
     if voltage is not None and profile.enable_envelope:
-        metrics.update(envelope_metrics(voltage, reference.f1x))
+        metrics.update(envelope_metrics(voltage, frozen.f1x))
     return metrics
