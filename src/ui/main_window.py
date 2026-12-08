@@ -116,16 +116,17 @@ class MainWindow(QMainWindow):
         toolbars.addLayout(acquisition)
 
         files = QHBoxLayout()
-        self.archive_spectrum = QCheckBox("自动保存原始时域 / FFT")
+        self.archive_spectrum = QCheckBox("自动保存精简时域 / FFT")
         self.archive_spectrum.setChecked(bool(preferences.get("archive", storage["auto_archive_raw"])))
         self.archive_spectrum.setToolTip(
-            "勾选后长期保存时域和 FFT CSV。时域每 10 ms 取一点，FFT 保存 1 Hz 单列 ASD。\n"
+            "勾选后长期保存时域和 FFT CSV。3 秒时域共 300 点，FFT 保存 1 Hz 单列 ASD。\n"
             f"文件名以产品 SN 开头，保存目录 {self.repo.sn_dir}")
         self.archive_spectrum.toggled.connect(self.save_preferences)
         files.addWidget(self.archive_spectrum)
         files.addStretch()
         self.save_records_button = self.action(files, "保存检测记录", self.save_records)
         self.snapshot_button = self.action(files, "导出当前波形/频谱", self.export_snapshot)
+        self.snapshot_button.setToolTip("时域每 10 ms 导出一点，3 秒共 300 点。")
         self.spectrum_button = self.action(files, "导出原始频谱", self.export_spectrum)
         self.clear_records_button = self.action(files, "清空记录", self.clear_records)
         toolbars.addLayout(files)
@@ -338,6 +339,7 @@ class MainWindow(QMainWindow):
             "手动采集使用 T7 连续读取，每 3 秒生成一条完整记录。\n"
             "进入自动化后，由 PLC 到位信号启动检测，整托完成后自动保存 CSV。\n"
             "每次测试的数据按 SN 自动保存，勾选后长期保存精简时域和 FFT。\n"
+            "自动保存和手动导出的时域均为 3 秒 300 点。\n"
             "自动化中光路异常、未启转或偏速、临界预警、高散斑会按条件原位重测。"
             "重测后仍异常时记录 NG，由 PLC 确认后继续下一点。\n"
             "双击记录可查看已保存的波形和频谱。")

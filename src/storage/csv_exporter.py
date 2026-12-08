@@ -75,15 +75,15 @@ def write_snapshot(path, capture):
     if capture.compact_spectrum:
         write_archived_snapshot(path, capture)
         return
-    raw = capture.voltage
-    samples = len(raw) if raw is not None else 0
+    stride = round(WAVEFORM_INTERVAL_SECONDS * SAMPLE_RATE)
+    raw = capture.voltage[::stride] if capture.voltage is not None else ()
     spec = capture.spectrum
     with Path(path).open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
         writer.writerow(("source", capture.source))
         writer.writerow(("time_s", "volts", "frequency_hz", "asd_int_mm_s2_sqrt_hz", "asd_full_mm_s2_sqrt_hz"))
-        for i in range(max(samples, BINS)):
-            waveform = (f"{i/SAMPLE_RATE:.5f}", f"{raw[i]:.12g}") if i < samples else ("", "")
+        for i in range(max(len(raw), BINS)):
+            waveform = (f"{i * stride / SAMPLE_RATE:.5f}", f"{raw[i]:.12g}") if i < len(raw) else ("", "")
             spectrum = (i, f"{spec.asd_int[i]:.9g}", f"{spec.asd_full[i]:.9g}") if i < BINS else ("", "", "")
             writer.writerow((*waveform, *spectrum))
 

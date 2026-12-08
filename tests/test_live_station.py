@@ -1,4 +1,5 @@
 from concurrent.futures import Future
+import csv
 from datetime import datetime, timedelta
 import json
 from tempfile import TemporaryDirectory
@@ -534,6 +535,7 @@ class LiveWindowTest(unittest.TestCase):
                 self.assertEqual(traffic[index + 1], (3500, PC_DONE))
                 saved = window.repo.capture(rows[0])
                 self.assertEqual(saved.archived_waveform.time.shape, (300,))
+                self.assertEqual(list(Path(folder).rglob("*.npz")), [])
                 self.assertEqual(window.eng.last[0].voltage.shape, (300_000,))
                 self.assertEqual(window.eng.last[0].calibration.scale(), 83018)
                 self.assertTrue(window.repo.spectrum_path(rows[0]).name.startswith("无SN_"))
@@ -655,6 +657,17 @@ class LiveWindowTest(unittest.TestCase):
                     window.save_records()
                     self.assertEqual([call.args[1] for call in save_csv.call_args_list],
                                      [f"{latest_prefix}_导出频谱.csv", f"{latest_prefix}_检测记录.csv"])
+                    window.export_snapshot()
+                    export = Path(folder) / save_csv.call_args.args[1]
+                    save_csv.call_args.args[2](export)
+                    with export.open(encoding="utf-8-sig", newline="") as stream:
+                        next(stream)  # Source metadata precedes the CSV header.
+                        exported = list(csv.DictReader(stream))
+                    points = [float(item["time_s"]) for item in exported if item["time_s"]]
+                    np.testing.assert_allclose(points, np.arange(300) / 100)
+                    self.assertEqual(len(exported), 25_600)
+                    self.assertEqual(exported[-1]["frequency_hz"], "25599")
+                    self.assertEqual(list(Path(folder).rglob("*.npz")), [])
                     window.playback(first)
                     window.export_snapshot()
                     first_prefix = Path(first["file_prefix"]).name
