@@ -1,6 +1,8 @@
 from datetime import datetime
+from hmac import compare_digest
 import json
 import logging
+import os
 from pathlib import Path
 import sqlite3
 from statistics import median
@@ -15,6 +17,7 @@ from src.algo.fft_asd import Calibration
 from src.algo.nmb1140_fault import Baseline
 from src.algo.spectrum_csv import write_compact_spectrum_csv, write_spectrum_csv
 from src.algo.v34_engine import evaluate
+from src.algo.v34_params import ExperimentProfile
 from src.daq.t7_driver import device_settings
 from src.plc.fins_automation import AutoSetup
 from src.storage.csv_exporter import write_records, write_snapshot
@@ -24,6 +27,8 @@ from src.storage.station_records import StationRecords
 from src.storage.traceability import Traceability, legacy_profile_path, load_traceability
 from src.workers.live_station import LiveStation
 from .eng_view import EngineeringView
+from .experiment_panel import ExperimentPanel
+from .focus_dialog import FocusDialog
 from .prod_view import ProductionView, frame, label
 
 LOGGER = logging.getLogger(__name__)
@@ -48,6 +53,12 @@ class MainWindow(QMainWindow):
         self.records = StationRecords(self.repo, self.root, storage, self.traceability)
         self.live = live_factory(config, daq, calibration, self.records, self)
         self.closing = self.manual_active = self.manual_stopping = False
+        self.focus_active = False
+        self.experiment_path = self.root / "config/v34_params.json"
+        try:
+            self.records.experiment = ExperimentProfile.load(self.experiment_path)
+        except (OSError, ValueError, TypeError) as exc:
+            LOGGER.warning("试验配置无效，旁路试验保持关闭：%s", exc)
         self.manual_tray_edited = False
         self.live_state = None
         self.view_batch = None
@@ -79,6 +90,7 @@ class MainWindow(QMainWindow):
         self.edit_product_button = self.action(header, "设置产品", self.edit_products)
         self.engineering_button = self.action(header, "工艺分析", self.toggle_engineering)
         self.engineering_button.setCheckable(True)
+        self.action(header, "实时对焦", self.open_focus)
         self.settings_button = self.action(header, "系统设置", self.open_settings)
         self.action(header, "帮助", self.show_help)
         self.action(header, "退出", self.close)
@@ -136,6 +148,8 @@ class MainWindow(QMainWindow):
         split.setObjectName("measurementSplit")
         split.setHandleWidth(8)
         self.eng = EngineeringView(calibration, baseline, daq)
+        self.experiment_panel = ExperimentPanel(self.records.experiment)
+        self.eng.tabs.insertTab(self.eng.tabs.count() - 1, self.experiment_panel, "试验参数")
         self.eng.tabs.setTabVisible(self.eng.tabs.count() - 1, False)
         self.eng.tabs.hide()
         split.addWidget(self.eng)
@@ -178,6 +192,13 @@ class MainWindow(QMainWindow):
         self.live.completed.connect(self.show_outcome)
         self.live.manual_captured.connect(self.show_outcome)
         self.live.manual_stopped.connect(self.manual_finished)
+        self.focus_dialog = FocusDialog(self, config["algorithm_v34"]["station_fh_warn_median"])
+        self.focus_dialog.start.clicked.connect(self.start_focus)
+        self.focus_dialog.stop.clicked.connect(self.stop_focus)
+        self.focus_dialog.finished.connect(self.stop_focus)
+        self.live.focus_reading.connect(self.show_focus_reading)
+        self.live.focus_stopped.connect(self.focus_finished)
+        self.experiment_panel.save_requested.connect(self.save_experiment_profile)
         self.live.preview.connect(self.update_preview)
         self.live.retrying.connect(self.show_retry)
         self.refresh()
@@ -333,6 +354,66 @@ class MainWindow(QMainWindow):
         self.eng.tabs.setTabVisible(index, True)
         self.eng.tabs.setCurrentIndex(index)
 
+    def open_focus(self):
+        if self.automatic_active or self.manual_active:
+            QMessageBox.information(self, "实时对焦", "请先退出自动化或停止手动采集，再开始对焦。")
+            return
+        self.focus_dialog.show()
+        self.focus_dialog.raise_()
+
+    def start_focus(self):
+        if self.closing or self.automatic_active or self.manual_active or self.focus_active:
+            self.focus_dialog.set_status("请先停止当前采集或退出自动化")
+            return
+        if not self.live_state or not self.live_state.device_ready or not self.live.start_focus():
+            self.focus_dialog.set_status("等待 LabJack 就绪")
+            return
+        self.focus_active = True
+        self.focus_dialog.set_running(True)
+        self.focus_dialog.set_status("正在收集首个 3 秒窗口")
+        self.update_controls()
+
+    def stop_focus(self):
+        if self.focus_active:
+            self.focus_dialog.stop.setEnabled(False)
+            self.live.stop_focus()
+
+    def focus_finished(self, error):
+        self.focus_active = False
+        self.focus_dialog.set_running(False)
+        self.focus_dialog.set_status(error or "对焦已停止", "#fb7185" if error else "#94a3b8")
+        self.update_controls()
+
+    def show_focus_reading(self, fm, fh):
+        if self.focus_active:
+            self.focus_dialog.update_reading(fm, fh)
+
+    def engineering_authorized(self):
+        password = os.getenv("SPECTRUM_ENGINEERING_PASSWORD", "")
+        if not password:
+            return True
+        supplied, confirmed = QInputDialog.getText(self, "工艺设置", "工艺口令", QLineEdit.EchoMode.Password)
+        if confirmed and compare_digest(password.encode(), supplied.encode()):
+            return True
+        if confirmed:
+            QMessageBox.warning(self, "工艺设置", "工艺口令错误")
+        return False
+
+    def save_experiment_profile(self, profile):
+        if self.manual_active or self.automatic_active or self.focus_active or self.closing:
+            QMessageBox.information(self, "采集中", "请先停止采集或退出自动化后保存试验配置。")
+            return
+        if not self.engineering_authorized():
+            return
+        try:
+            self.write_json(self.experiment_path, json.loads(profile.snapshot()))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "试验配置保存失败", str(exc))
+            return
+        self.records.experiment = profile
+        self.experiment_panel.apply_profile(profile)
+        self.append_log(f"旁路试验 · {profile.revision() if profile.enabled else '已关闭'}")
+
     def show_help(self):
         QMessageBox.information(
             self, "操作帮助",
@@ -345,8 +426,10 @@ class MainWindow(QMainWindow):
             "双击记录可查看已保存的波形和频谱。")
 
     def save_calibration(self, values):
-        if self.manual_active or self.automatic_active:
+        if self.manual_active or self.automatic_active or self.focus_active:
             QMessageBox.information(self, "采集中", "请停止手动采集或退出自动化后保存标定。")
+            return
+        if not self.engineering_authorized():
             return
         try:
             calibration = Calibration(**values)
@@ -364,7 +447,7 @@ class MainWindow(QMainWindow):
 
     def update_controls(self):
         auto = self.automatic_active
-        idle = not (self.manual_active or auto or self.closing)
+        idle = not (self.manual_active or self.focus_active or auto or self.closing)
         state = self.live_state
         plc = state.plc if state else None
         t7_ready = state is not None and state.device_ready
@@ -381,6 +464,7 @@ class MainWindow(QMainWindow):
                        self.serial_input, self.archive_spectrum, self.settings_button, self.prod.log, self.eng.records):
             widget.setEnabled(idle)
         self.eng.save_calibration_button.setEnabled(idle)
+        self.experiment_panel.setEnabled(idle)
         self.mapping_setup_button.setEnabled(idle and self.traceability is not None)
         self.save_records_button.setEnabled(idle and bool(self.recent))
         self.clear_records_button.setEnabled(idle and bool(self.recent or self.tray_input.text().strip()))
@@ -392,6 +476,8 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def toggle_manual(self):
+        if self.focus_active:
+            return
         if self.manual_active:
             self.manual_stopping = True
             self.live.stop_manual()
@@ -425,7 +511,7 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def toggle_auto(self):
-        if self.manual_active:
+        if self.manual_active or self.focus_active:
             return
         if self.live.auto_setup is not None:
             self.live.set_armed(None)
@@ -451,6 +537,7 @@ class MainWindow(QMainWindow):
     def update_live(self, state):
         previous, self.live_state = self.live_state, state
         plc = state.plc
+        self.focus_dialog.set_location(plc)
         if self.traceability is not None:
             self.traceability.state = (
                 bool(plc and state.device_ready), "running" if state.running or self.manual_active else "idle",
@@ -539,6 +626,7 @@ class MainWindow(QMainWindow):
             return
         if self.traceability is not None:
             self.traceability.stop()
+        self.records.close()
         super().closeEvent(event)
 
     def batch_rows(self, limit=None):

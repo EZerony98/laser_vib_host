@@ -14,3 +14,4 @@ build/
 .env.*
 /tests/fixtures/reports/
 /config/legacy_spectrum.json
+/config/v34_params.json

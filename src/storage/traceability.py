@@ -96,13 +96,16 @@ def result_payload(identity, product, outcome, metrics, station_code):
     capture = outcome.capture
     asd = capture.spectrum.asd_full if capture else None
     main_peak = int(np.argmax(asd[100:]) + 100) if asd is not None else None
+    category_codes = {"bearing_limit": "SPECTRUM_LIMIT", "measurement_error": "SPECTRUM_MEASUREMENT",
+                      "borderline": "SPECTRUM_BORDERLINE"}
+    code = "0" if outcome.output == "OK" else category_codes.get(metrics.get("result_category"), "SPECTRUM_UNCLASSIFIED")
     common = dict(
         spectrum_rms_mm_s2=metrics.get("RMS") if metrics.get("时域单位") == "mm/s²" else None,
         spectrum_vpp_mm_s2=metrics.get("Vpp") if metrics.get("时域单位") == "mm/s²" else None,
         spectrum_dominant_frequency_hz=main_peak,
         spectrum_dominant_amplitude=float(asd[main_peak]) if main_peak is not None else None,
         spectrum_passed=outcome.output == "OK",
-        spectrum_result_code="0" if outcome.output == "OK" else "SPECTRUM_LIMIT",
+        spectrum_result_code=code,
         fft_mode="asd", amplitude_unit="mm/s^2/√Hz",
     )
     return {

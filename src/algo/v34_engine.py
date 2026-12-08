@@ -6,6 +6,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
 from .fft_asd import BINS, Spectrum
+from .v34_params import FROZEN_V34, V34Params
 
 FREQUENCY = np.arange(BINS)
 RESIDUE = FREQUENCY % 300
@@ -61,19 +62,19 @@ class Result:
                     SN14790=self.sn14790, W5_sn=self.w5_sn)
 
 
-def classify(fm, fh, a300, a600, f1x, severity):
+def classify(fm, fh, a300, a600, f1x, severity, params: V34Params = FROZEN_V34):
     spin = max(a300, a600)
-    if fm < 0.35 or (fm < 1 and spin < 20):
+    if fm < params.fm_loss_hard or (fm < params.fm_loss_soft and spin < params.spin_min_amp):
         return Zone.LOSS
-    if fm >= 100 or fh >= 100:
+    if fm >= params.floor_saturation_max or fh >= params.floor_saturation_max:
         return Zone.DEFOCUS
-    if spin < 20 or (abs(f1x - 300) > 15 and a300 < 5):
+    if spin < params.spin_min_amp or (abs(f1x - 300) > 15 and a300 < 5):
         return Zone.SPEED
-    if severity >= 1.05:
+    if severity >= params.sev_ng_threshold:
         return Zone.NG
-    if severity >= 0.70 and fh >= 26:
+    if severity >= params.sev_speckle_floor and fh >= params.fh_speckle_threshold:
         return Zone.SPECKLE
-    if severity >= 0.90:
+    if severity >= params.sev_warn_threshold:
         return Zone.WARNING
     return Zone.OK
 
@@ -83,17 +84,23 @@ def peak(values, *windows):
     return max(float(values[a:b + 1].max()) for a, b in windows)
 
 
-def evaluate(spectrum: Spectrum) -> Result:
+def spectral_floors(spectrum: Spectrum):
+    return tuple(float(spectrum.asd_int[a:b].mean(dtype=np.float64)) for a, b in
+                 ((4000, 7000), (10500, 16500), (17500, 24500)))
+
+
+def evaluate(spectrum: Spectrum, params: V34Params = FROZEN_V34) -> Result:
     integer = spectrum.asd_int
     full = spectrum.asd_full.astype(np.float64)
-    fm, fh, fu = (float(integer[a:b].mean(dtype=np.float64)) for a, b in
-                  ((4000, 7000), (10500, 16500), (17500, 24500)))
+    fm, fh, fu = spectral_floors(spectrum)
     f1x = int(np.argmax(full[250:351])) + 250
     a300, a600 = peak(full, (294, 306)), peak(full, (594, 608))
     bg = np.full(BINS, np.nan)
     bg[50:-50] = np.median(sliding_window_view(integer, 101)[:, ::5], axis=1)
     # Match the reference's single-precision intermediate arrays before scoring.
-    sn = ((full + 2) / np.maximum(bg + 2, np.where(FREQUENCY < 10000, 3.5, 6.5))).astype(np.float32)
+    damping = params.sn_c_add
+    floor = np.where(FREQUENCY < 10000, params.sn_min_mid, params.sn_min_high)
+    sn = ((full + damping) / np.maximum(bg + damping, floor)).astype(np.float32)
     mid = (full / (fm + 5)).astype(np.float32)
     floors = np.where(FREQUENCY < 10000, fm, np.where(FREQUENCY < 17000, fh, fu))
     local = (full / (floors + 5)).astype(np.float32)
@@ -114,6 +121,9 @@ def evaluate(spectrum: Spectrum) -> Result:
              peak(sn, ULTRA[0]) / 5.5, u30_pair / 9.3,
              peak(local, ULTRA[-1]) / 2.55, u30g / 52.3)
     r6 = sum(sorted(peak(sn, w) for w in COMB)[-4:]) / 29
-    rules = (r1, r2, r3, r4, r5, r6)
-    return Result(classify(fm, fh, a300, a600, f1x, max(rules)), rules,
+    compensation = 1.0 + params.fh_comp_k * min(1.5, max(0.0, (fh - 20) / 40))
+    rules = tuple(score * scale if enabled else 0.0 for score, scale, enabled in
+                  zip((r1, r2 * compensation, r3 * compensation, r4 * compensation,
+                       r5 * compensation, r6 * compensation), params.rule_scale, params.rule_enabled, strict=True))
+    return Result(classify(fm, fh, a300, a600, f1x, max(rules), params), rules,
                   fm, fh, fu, f1x, a300, a600, u30g, sn14790, w5_sn, bg)

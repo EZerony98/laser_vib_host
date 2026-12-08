@@ -462,6 +462,101 @@ class FinsTransportTest(unittest.TestCase):
 
 
 class LiveWindowTest(unittest.TestCase):
+    def test_focus_uses_t7_exclusively_and_never_creates_a_record(self):
+        from contextlib import contextmanager
+        from PyQt6.QtCore import QEventLoop, QTimer
+        from PyQt6.QtWidgets import QApplication
+        from src.algo.v34_params import ExperimentProfile
+        from src.ui.main_window import MainWindow
+        from src.workers.live_station import LiveStation
+
+        app = QApplication.instance() or QApplication([])
+        commands = []
+        stopped = Event()
+
+        class Plc:
+            def read_words(self, area, address, count):
+                registers = {3008: 33, 3501: PLC_READY, 3504: 1, 3508: 4}
+                return [registers.get(i, 0) for i in range(address, address + count)]
+
+            def write_words(self, area, address, values):
+                commands.append(address)
+
+            def close(self):
+                pass
+
+        class Driver:
+            def __init__(self, daq, calibration):
+                self.calibration = calibration
+
+            def probe(self):
+                return "T7 test"
+
+            @contextmanager
+            def stream(self, *, cancel, on_samples):
+                def windows():
+                    volts = np.zeros(300_000)
+                    on_samples(volts)
+                    yield Capture("LabJack test", sample, volts, self.calibration)
+                    cancel.wait(4)
+                try:
+                    yield windows()
+                finally:
+                    stopped.set()
+
+        def factory(config, daq, calibration, records, parent):
+            return LiveStation(config, daq, calibration, records, parent,
+                               client_factory=lambda _: Plc(), driver_factory=Driver)
+
+        with TemporaryDirectory() as folder:
+            sample = read_spectrum(materialize(folder, "clean"))
+            window = MainWindow(ROOT, SETTINGS, Path(folder) / "test.db", live_factory=factory)
+            window.experiment_path = Path(folder) / "v34_params.json"
+            readings = []
+            states = []
+            loop = QEventLoop()
+            deadline = QTimer(singleShot=True)
+            deadline.timeout.connect(loop.quit)
+
+            def ready(state):
+                if state.device_ready and state.plc and not states:
+                    window.open_focus()
+                    window.focus_dialog.start.click()
+                    states.append((window.focus_active, window.automatic.isEnabled(),
+                                   window.live.set_armed(AutoSetup("C68", "", True))))
+
+            def report(fm, fh):
+                readings.append((fm, fh, window.focus_dialog.location.text()))
+                window.focus_dialog.close()
+
+            window.live.updated.connect(ready)
+            window.live.focus_reading.connect(report)
+            window.live.focus_stopped.connect(loop.quit)
+            deadline.start(5000)
+            try:
+                with patch.dict(os.environ, {"SPECTRUM_ENGINEERING_PASSWORD": "fixture-password"}), \
+                        patch("src.ui.main_window.QInputDialog.getText", return_value=("wrong", True)) as prompt, \
+                        patch("src.ui.main_window.QMessageBox.warning"):
+                    loop.exec()
+                    prompt.assert_not_called()
+                    trial = ExperimentProfile(enabled=True)
+                    window.save_experiment_profile(trial)
+                    self.assertFalse(window.experiment_path.exists())
+                    prompt.return_value = ("fixture-password", True)
+                    window.save_experiment_profile(trial)
+                    self.assertEqual(ExperimentProfile.load(window.experiment_path), trial)
+                self.assertEqual(states, [(True, False, False)])
+                self.assertEqual(readings, [(0.0, 0.0, "托盘 33 · 点位 4")])
+                self.assertTrue(stopped.is_set())
+                self.assertFalse(window.focus_active)
+                self.assertTrue(window.automatic.isEnabled())
+                self.assertEqual(window.repo.rows(), [])
+                self.assertTrue(all(address == 3503 for address in commands))
+            finally:
+                window.close()
+                self.assertTrue(window.live.wait(4000))
+                app.processEvents()
+
     def test_live_operator_workflow_and_archive(self):
         from copy import deepcopy
         from tempfile import TemporaryDirectory

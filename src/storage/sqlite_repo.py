@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 import os
 from contextlib import closing
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ import numpy as np
 from src.algo.fft_asd import Calibration, Spectrum
 from src.algo.spectrum_csv import read_spectrum, write_compact_spectrum_csv
 from src.daq.base_driver import Capture
+from src.plc.decisions import recorded_category
 from .csv_exporter import read_archived_waveform, write_record_csv, write_waveform_csv
 
 
@@ -330,6 +332,19 @@ class Repository:
                 return Capture(item["source"], spectrum, voltage, calibration)
         return Capture(item["source"], spectrum)
 
+    def save_experiment(self, run_id, observations):
+        row = self.run(run_id)
+        if row is None:
+            return
+        metrics = json.loads(row["metrics"])
+        metrics.update(observations)
+        row["metrics"] = json.dumps(metrics, allow_nan=False)
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE runs SET metrics=? WHERE id=?", (row["metrics"], run_id))
+        if row["file_prefix"]:
+            path = self.archive_path(row["file_prefix"], "测试数据")
+            self.write_atomic(path, lambda stream: write_record_csv(stream, (row,)))
+
     def rows(self, output="", limit=None, after="", before="", *, after_id=0, mode="", batch_id=None):
         with closing(self.connect()) as db:
             db.row_factory = sqlite3.Row
@@ -346,7 +361,10 @@ class Repository:
         if start > now:
             start -= timedelta(hours=12)
         with closing(self.connect()) as db:
-            return db.execute("""SELECT count(*), coalesce(sum(output='OK'),0),
-                coalesce(sum(output='NG'),0), coalesce(sum(output='OK' AND attempts=1),0),
-                coalesce(sum(output='RET'),0) FROM runs WHERE time>=? AND mode='production'""",
-                (start.isoformat(),)).fetchone()
+            rows = db.execute("SELECT output,attempts,metrics FROM runs WHERE time>=? AND mode='production'",
+                              (start.isoformat(),)).fetchall()
+        counts = Counter(output for output, _, _ in rows)
+        direct = sum(output == "OK" and attempts == 1 for output, attempts, _ in rows)
+        categories = Counter(recorded_category(output, json.loads(metrics)) for output, _, metrics in rows
+                             if output != "OK")
+        return len(rows), counts["OK"], counts["NG"], direct, counts["RET"], categories

@@ -8,8 +8,8 @@ from time import monotonic
 import numpy as np
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from src.algo.fft_asd import SAMPLE_RATE
-from src.algo.v34_engine import evaluate
+from src.algo.fft_asd import SAMPLE_RATE, SAMPLES, from_voltage
+from src.algo.v34_engine import evaluate, spectral_floors
 from src.daq.base_driver import ac_signal
 from src.daq.t7_driver import T7Driver
 from src.plc.decisions import REASONS, RESULT_OUTPUTS, retry_delay_ms
@@ -87,6 +87,26 @@ class ManualRequest:
 
 
 @dataclass(frozen=True)
+class FocusRequest:
+    cancel: Event
+
+
+class FocusBuffer:
+    def __init__(self, calibration, publish, *, clock=monotonic):
+        self.calibration, self.publish, self.clock = calibration, publish, clock
+        self.voltage = np.empty(0)
+        self.last = float("-inf")
+
+    def append(self, block):
+        self.voltage = np.concatenate((self.voltage, block))[-SAMPLES:]
+        now = self.clock()
+        if self.voltage.size == SAMPLES and now - self.last >= 0.18:
+            fm, fh, _ = spectral_floors(from_voltage(self.voltage, self.calibration))
+            self.last = now
+            self.publish(fm, fh)
+
+
+@dataclass(frozen=True)
 class StationState:
     plc: PlcState | None
     heartbeat_stale: bool
@@ -110,6 +130,8 @@ class LiveStation(QThread):
     completed = pyqtSignal(str, str, object)
     manual_captured = pyqtSignal(str, str, object)
     manual_stopped = pyqtSignal(str)
+    focus_reading = pyqtSignal(float, float)
+    focus_stopped = pyqtSignal(str)
     preview = pyqtSignal(object)
     retrying = pyqtSignal(str)
 
@@ -120,12 +142,12 @@ class LiveStation(QThread):
         self.records = records
         self.client_factory, self.driver_factory = client_factory, driver_factory
         self.auto_setup = None
-        self.manual_request = None
+        self.acquisition_request = None
         self.exiting = Event()
         self.retry_request = Event()
 
     def set_armed(self, setup: AutoSetup | None):
-        if setup is not None and self.manual_request is not None:
+        if setup is not None and self.acquisition_request is not None:
             return False
         self.retry_request.clear()
         self.auto_setup = setup
@@ -136,19 +158,32 @@ class LiveStation(QThread):
             self.retry_request.set()
 
     def start_manual(self, identity, archive):
-        if self.auto_setup is not None or self.manual_request is not None or self.exiting.is_set():
-            return False
-        self.manual_request = ManualRequest(Event(), identity, archive)
-        return True
+        return self.request_acquisition(ManualRequest(Event(), identity, archive))
 
     def stop_manual(self):
-        request = self.manual_request
-        if request is not None:
+        request = self.acquisition_request
+        if isinstance(request, ManualRequest):
+            request.cancel.set()
+
+    def start_focus(self):
+        return self.request_acquisition(FocusRequest(Event()))
+
+    def request_acquisition(self, request):
+        if self.auto_setup is not None or self.acquisition_request is not None or self.exiting.is_set():
+            return False
+        self.acquisition_request = request
+        return True
+
+    def stop_focus(self):
+        request = self.acquisition_request
+        if isinstance(request, FocusRequest):
             request.cancel.set()
 
     def shutdown(self):
         self.auto_setup = None
-        self.stop_manual()
+        request = self.acquisition_request
+        if request is not None:
+            request.cancel.set()
         self.exiting.set()
 
     def run(self):
@@ -203,6 +238,19 @@ class LiveStation(QThread):
         except Exception as exc:
             return str(exc)
 
+    def read_focus(self, request):
+        try:
+            driver = self.driver()
+            window = FocusBuffer(driver.calibration, self.focus_reading.emit)
+            with driver.stream(cancel=request.cancel, on_samples=window.append) as captures:
+                for _ in captures:
+                    if request.cancel.is_set():
+                        break
+        except Exception as exc:
+            if not request.cancel.is_set():
+                return str(exc)
+        return ""
+
     def poll_loop(self, auto, client, pool):
         cfg = self.config["plc_fins"]
         poll_interval = cfg["poll_interval_ms"] / 1000
@@ -213,7 +261,7 @@ class LiveStation(QThread):
         previous = last_setup = None
         device_ready, device_text = False, "正在连接 T7"
         last_probe = float("-inf")
-        pending_probe = manual_future = None
+        pending_probe = acquisition_future = None
         while not self.exiting.is_set():
             now = monotonic()
             if pending_probe is not None and pending_probe.done():
@@ -225,24 +273,28 @@ class LiveStation(QThread):
                     if previous is None or previous.device != device_text:
                         LOGGER.warning("T7 连接失败：%s", exc)
                 pending_probe = None
-            if manual_future is not None and manual_future.done():
-                error = manual_future.result()
-                manual_future = None
-                self.manual_request = None
+            if acquisition_future is not None and acquisition_future.done():
+                error = acquisition_future.result()
+                acquisition_future = None
+                focus = isinstance(self.acquisition_request, FocusRequest)
+                self.acquisition_request = None
                 if error:
                     device_ready, device_text = False, error
-                    LOGGER.error("手动采集失败：%s", error)
-                self.manual_stopped.emit(error)
+                    LOGGER.error("%s失败：%s", "实时对焦" if focus else "手动采集", error)
+                stopped = self.focus_stopped if focus else self.manual_stopped
+                stopped.emit(error)
 
-            request = self.manual_request
-            if (request is not None and manual_future is None and pending_probe is None
+            request = self.acquisition_request
+            if (request is not None and acquisition_future is None and pending_probe is None
                     and not auto.armed and not auto.worker_busy):
+                focus = isinstance(request, FocusRequest)
                 if request.cancel.is_set() or not device_ready:
-                    self.manual_request = None
-                    self.manual_stopped.emit("" if request.cancel.is_set() else "LabJack 尚未就绪")
+                    self.acquisition_request = None
+                    stopped = self.focus_stopped if focus else self.manual_stopped
+                    stopped.emit("" if request.cancel.is_set() else "LabJack 尚未就绪")
                 else:
-                    manual_future = pool.submit(self.record_manual, request)
-            if (not auto.armed and not auto.worker_busy and self.manual_request is None
+                    acquisition_future = pool.submit(self.read_focus if focus else self.record_manual, request)
+            if (not auto.armed and not auto.worker_busy and self.acquisition_request is None
                     and pending_probe is None and now - last_probe >= 2):
                 pending_probe = pool.submit(lambda: self.driver().probe())
                 last_probe = now

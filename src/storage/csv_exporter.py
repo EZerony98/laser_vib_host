@@ -7,10 +7,22 @@ import numpy as np
 
 from src.algo.fft_asd import BINS, SAMPLE_RATE
 from src.daq.base_driver import ArchivedWaveform, ac_signal
+from src.plc.decisions import CATEGORY_LABELS, recorded_category
 
 METRICS = ("RMS", "Vpp", "时域单位", "Sev_34", "F1X", "FM", "FH", "FU", "A300", "A600",
            "R1", "R2", "R3", "R4", "R5", "R6", "U30G", "SN14790", "W5_sn")
 WAVEFORM_INTERVAL_SECONDS = 0.01
+REPORT_FIELDS = {
+    "result_category": "结果分类", "result_reason": "分类原因", "production_profile": "生产参数版本",
+    "trial_profile": "试验参数版本", "trial_settings": "试验参数", "trial_status": "试验状态",
+}
+TRIAL_METRICS = ("trial_zone", "trial_sev", "trial_result", "clean_zone", "clean_result",
+                 "FM_clean", "FH_clean", "Sev_clean", "spikes_replaced", "Env_BPFO", "Env_BPFI", "Env_BSF", "Env_Max")
+
+
+def report_values(row, metrics):
+    values = {**metrics, "result_category": CATEGORY_LABELS[recorded_category(row["output"], metrics)]}
+    return tuple(values.get(key, "") for key in (*REPORT_FIELDS, *TRIAL_METRICS))
 
 
 def write_records(path, rows, *, summary=()):
@@ -33,14 +45,14 @@ def write_record_rows(stream, rows, *, summary=()):
         writer.writerows(summary)
         writer.writerow(())
     writer.writerow(("时间", "型号", "操作员", "托盘编号", "电机编号", "产品SN", "采集方式", "判定",
-                     "采集次数", "判定详情", *METRICS, "数据来源"))
+                     "采集次数", "判定详情", *METRICS, "数据来源", *REPORT_FIELDS.values(), *TRIAL_METRICS))
     for row in rows:
         metrics = json.loads(row["metrics"])
         mode = "手动" if row["mode"] == "manual" else "自动"
         writer.writerow([row["time"].replace("T", " "), row["model"], row["operator"],
                          row["tray"], row["position"], row["serial"], mode,
                          *(row[key] for key in ("output", "attempts", "detail")),
-                         *(metrics.get(key, "") for key in METRICS), row["source"]])
+                         *(metrics.get(key, "") for key in METRICS), row["source"], *report_values(row, metrics)])
 
 
 def write_waveform_csv(stream, capture, interval=WAVEFORM_INTERVAL_SECONDS):

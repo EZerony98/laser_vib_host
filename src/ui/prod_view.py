@@ -3,6 +3,8 @@ import json
 from PyQt6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel,
                              QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
+from src.plc.decisions import CATEGORY_LABELS, recorded_category
+
 COLORS = {"OK": "#34d399", "NG": "#fb7185", "RET": "#fbbf24", "WAIT": "#7dd3fc", "BUSY": "#7dd3fc"}
 
 
@@ -60,11 +62,13 @@ class ProductionView(QWidget):
         toolbar.addWidget(self.record_count)
         toolbar.addWidget(self.progress)
         toolbar.addStretch()
+        self.categories = label("", "small")
+        toolbar.addWidget(self.categories)
         self.shift = label("", "small")
         toolbar.addWidget(self.shift)
         layout.addLayout(toolbar)
         self.log = table(("时间", "型号", "托盘", "点位", "产品 SN", "RMS", "峰峰值",
-                          "1X", "Sev", "次数", "结果", "判定依据"))
+                          "1X", "Sev", "次数", "结果", "分类", "判定依据"))
         self.log.setMinimumHeight(96)
         layout.addWidget(self.log, 1)
         self.paint_verdict("WAIT")
@@ -85,10 +89,13 @@ class ProductionView(QWidget):
                                  f"FM {result.fm:.2f} / FH {result.fh:.2f}")
 
     def refresh(self, records, stats):
-        total, ok, ng, direct, ret = stats
+        total, ok, ng, direct, ret, categories = stats
         self.record_count.setText(f"记录 {len(records)}")
         ratio = f"{100*direct/total:.1f}%" if total else "—"
         self.shift.setText(f"当班 {total}   OK {ok}   NG {ng}   重测 {ret}   一次直通率 {ratio}")
+        self.categories.setText(f"当班超限 {categories['bearing_limit']} · 测量异常 {categories['measurement_error']}"
+                                f" · 临界 {categories['borderline']}")
+        self.categories.setToolTip(f"含 NG 及重测记录 · 未分类 {categories['unknown']}")
         rows = []
         for row in records:
             metrics = json.loads(row["metrics"])
@@ -99,6 +106,7 @@ class ProductionView(QWidget):
             rows.append((row["time"].replace("T", " "), row["model"], row["tray"], row["position"] or "",
                          row["serial"], *fields, f"{shaft} Hz" if shaft is not None else "—",
                          f"{severity:.3f}" if severity is not None else "—",
-                         row["attempts"], row["output"], row["detail"]))
+                         row["attempts"], row["output"], CATEGORY_LABELS[recorded_category(row["output"], metrics)],
+                         row["detail"]))
         fill_table(self.log, rows)
         self.log.scrollToBottom()

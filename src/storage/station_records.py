@@ -1,4 +1,5 @@
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
@@ -8,8 +9,10 @@ import sqlite3
 
 import numpy as np
 
+from src.algo.antispeckle import evaluate_experiment
+from src.algo.v34_params import ExperimentProfile, PRODUCTION_PROFILE
 from src.daq.base_driver import ac_signal
-from src.plc.decisions import REASONS
+from src.plc.decisions import REASONS, result_category
 from .csv_exporter import write_record_csv
 from .sqlite_repo import RunIdentity
 from .traceability import result_payload
@@ -25,6 +28,9 @@ class StationRecords:
         self.exports = Path(root) / settings["export_dir"]
         mapping = settings.get("tray_mapping_db")
         self.mapping = (Path(root) / mapping).resolve() if mapping else None
+        self.experiment = ExperimentProfile()
+        self.experiment_job = None
+        self.experiment_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="V34Lab")
 
     def find_product(self, identity):
         tray, position = identity.tray, identity.position
@@ -87,6 +93,11 @@ class StationRecords:
             thresholds = [f"R{i} {score:.2f}×" for i, score in enumerate(result.rules, 1) if score >= 1]
             detail = " · ".join(filter(None, (REASONS[result.zone], *thresholds, detail)))
             metrics = result.metrics()
+        zone = outcome.result.zone if outcome.result is not None else None
+        metrics.update(production_profile=PRODUCTION_PROFILE, result_category=result_category(outcome.output, zone),
+                       result_reason=REASONS[zone] if zone is not None else outcome.message)
+        if zone is not None:
+            metrics["v34_zone"] = zone.value
         if not serial:
             detail = " · ".join(filter(None, (detail, "缺少产品 SN，文件按无SN归档")))
         capture = outcome.capture
@@ -101,11 +112,19 @@ class StationRecords:
             elif mode == "production":
                 detail = " · ".join(filter(None, (detail, "缺少已核对的托盘 SN 绑定，结果仅本地保存")))
                 LOGGER.warning("MES未入队：托盘 %s 点位 %s 未匹配有效产品绑定", identity.tray, identity.position)
+        experiment = self.experiment
+        can_observe = False
+        if experiment.enabled and capture is not None and outcome.result is not None:
+            can_observe = self.experiment_job is None or self.experiment_job.done()
+            metrics.update(trial_profile=experiment.revision(), trial_settings=experiment.snapshot(),
+                           trial_status="待计算" if can_observe else "后台忙，已跳过")
         run_id = self.repo.save(
             source, outcome.output, outcome.attempts, detail, metrics, capture if archive else None,
             mode=mode, identity=identity, mapping_cycle=product["tray_cycle_id"] if product else None,
             mes_payload=mes_payload,
         )
+        if can_observe:
+            self.experiment_job = self.experiment_pool.submit(self.observe, run_id, outcome, experiment)
         if mes_payload is not None:
             try:
                 error = self.traceability.share(run_id=run_id)
@@ -115,6 +134,21 @@ class StationRecords:
                 detail = " · ".join(filter(None, (detail, "共享追溯待重试")))
                 self.traceability.report(f"MES 共享追溯待重试 · {error}")
         return source, detail, run_id
+
+    def observe(self, run_id, outcome, profile):
+        try:
+            metrics = evaluate_experiment(outcome.capture, outcome.attempts, profile, outcome.result)
+            metrics["trial_status"] = "完成"
+        except Exception:
+            LOGGER.exception("试验计算失败 · 记录 %s", run_id)
+            metrics = {"trial_status": "计算失败"}
+        try:
+            self.repo.save_experiment(run_id, metrics)
+        except (OSError, ValueError, sqlite3.Error):
+            LOGGER.exception("试验指标保存失败 · 记录 %s", run_id)
+
+    def close(self):
+        self.experiment_pool.shutdown()
 
     def finish(self, batch, skipped):
         now = datetime.now()
