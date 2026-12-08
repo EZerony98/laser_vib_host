@@ -14,6 +14,7 @@ from src.algo.v34_params import ExperimentProfile
 from src.daq.base_driver import ac_signal
 from src.plc.decisions import REASONS, SPECKLE_PASS, result_category
 from .csv_exporter import write_record_csv
+from .diagnostic_waveforms import DiagnosticWaveforms
 from .sqlite_repo import RunIdentity
 from .traceability import result_payload
 from .tray_mapping import ProductMappingNotFoundError
@@ -31,6 +32,14 @@ class StationRecords:
         self.experiment = ExperimentProfile()
         self.experiment_job = None
         self.experiment_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="V34Lab")
+        diagnostic = settings.get("diagnostic_waveforms")
+        self.diagnostics = None
+        if diagnostic is not None:
+            try:
+                if diagnostic.get("enabled", True):
+                    self.diagnostics = DiagnosticWaveforms(repo, diagnostic)
+            except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+                LOGGER.warning("诊断波形配置无效，继续生产采集 · %s", exc)
 
     def find_product(self, identity):
         tray, position = identity.tray, identity.position
@@ -128,6 +137,8 @@ class StationRecords:
             mode=mode, identity=identity, mapping_cycle=product["tray_cycle_id"] if product else None,
             mes_payload=mes_payload,
         )
+        if self.diagnostics is not None:
+            self.diagnostics.submit(run_id, outcome)
         if can_observe:
             self.experiment_job = self.experiment_pool.submit(self.observe, run_id, outcome, experiment)
         if mes_payload is not None:
@@ -155,6 +166,8 @@ class StationRecords:
 
     def close(self):
         self.experiment_pool.shutdown()
+        if self.diagnostics is not None:
+            self.diagnostics.close()
 
     def finish(self, batch, skipped):
         now = datetime.now()

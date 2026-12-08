@@ -64,6 +64,11 @@ storage:
   export_dir: "./exports"
   auto_archive_raw: true             # 10 ms 时域与 1 Hz 单列 ASD CSV，长期保留
   tray_mapping_db: ""                # 可选，指向旧工位的只读 traceability.db
+  diagnostic_waveforms:
+    enabled: true
+    retention_days: 30
+    short_max_gb: 12
+    full_max_gb: 2
 
 traceability:
   legacy_config: ""                    # 旧频谱 config.json 的绝对路径，沿用接口、令牌和绑定库

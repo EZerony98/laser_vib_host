@@ -65,6 +65,7 @@ class Outcome:
     message: str = ""
     run_id: int | None = None
     params: V34Params = FROZEN_V34
+    first_measurement: tuple | None = None
 
 
 @dataclass(frozen=True)

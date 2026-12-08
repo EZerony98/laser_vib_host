@@ -178,6 +178,7 @@ class FinsAutomationTest(unittest.TestCase):
         folder = self.enterContext(TemporaryDirectory())
         self.repo = Repository(Path(folder) / "results.db")
         self.records = StationRecords(self.repo, folder, SETTINGS["storage"])
+        self.addCleanup(self.records.close)
         self.writes, self.results, self.jobs, self.cancels = [], [], [], []
         self.setup = AutoSetup("C68", "张工", False)
         self.io = SimpleNamespace(read=lambda: self.plc, write=self.write)
@@ -688,7 +689,10 @@ class LiveWindowTest(unittest.TestCase):
                 self.assertEqual(traffic[index + 1], (3500, PC_DONE))
                 saved = window.repo.capture(rows[0])
                 self.assertEqual(saved.archived_waveform.time.shape, (300,))
-                self.assertEqual(list(Path(folder).rglob("*.npz")), [])
+                window.records.diagnostics.jobs.join()
+                with np.load(window.records.diagnostics.short_path(rows[0]), allow_pickle=False) as short:
+                    self.assertEqual(short["volts"].shape, (18_000,))
+                self.assertTrue(window.records.diagnostics.full_bundle(rows[0]).is_dir())
                 self.assertEqual(window.eng.last[0].voltage.shape, (300_000,))
                 self.assertEqual(window.eng.last[0].calibration.scale(), 83018)
                 self.assertTrue(window.repo.spectrum_path(rows[0]).name.startswith("无SN_"))
@@ -820,11 +824,20 @@ class LiveWindowTest(unittest.TestCase):
                     np.testing.assert_allclose(points, np.arange(300) / 100)
                     self.assertEqual(len(exported), 25_600)
                     self.assertEqual(exported[-1]["frequency_hz"], "25599")
-                    self.assertEqual(list(Path(folder).rglob("*.npz")), [])
+                    window.records.diagnostics.jobs.join()
+                    self.assertTrue(window.records.diagnostics.short_path(first).is_file())
+                    self.assertTrue(window.records.diagnostics.short_path(latest).is_file())
+                    self.assertIsNone(window.records.diagnostics.full_bundle(first))
                     window.playback(first)
                     window.export_snapshot()
                     first_prefix = Path(first["file_prefix"]).name
                     self.assertEqual(save_csv.call_args.args[1], f"{first_prefix}_导出波形频谱.csv")
+                dialogs = []
+                with patch("src.ui.main_window.DiagnosticDialog.exec", lambda dialog: dialogs.append(dialog)):
+                    window.diagnostic_button.click()
+                self.assertEqual(len(dialogs), 1)
+                self.assertEqual(len(dialogs[0].plot.listDataItems()[0].yData), 18_000)
+                self.assertIn("180 ms", dialogs[0].note.text())
                 with patch("src.ui.main_window.QDesktopServices.openUrl", return_value=True) as open_url:
                     window.open_archive()
                     self.assertEqual(Path(open_url.call_args.args[0].toLocalFile()),

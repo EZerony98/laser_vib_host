@@ -28,6 +28,7 @@ from src.storage.station_records import StationRecords
 from src.storage.traceability import Traceability, legacy_profile_path, load_traceability
 from src.workers.live_station import LiveStation
 from .eng_view import EngineeringView
+from .diagnostic_dialog import DiagnosticDialog
 from .experiment_panel import ExperimentPanel
 from .focus_dialog import FocusDialog
 from .prod_view import ProductionView, frame, label
@@ -175,6 +176,7 @@ class MainWindow(QMainWindow):
         activity.addWidget(self.mapping_status)
         activity.addStretch()
         self.action(activity, "打开归档", self.open_archive).setToolTip(str(self.repo.sn_dir))
+        self.diagnostic_button = self.action(activity, "诊断波形", self.open_diagnostic_waveform)
         self.mapping_setup_button = self.action(activity, "映射设置", self.choose_legacy_config)
         self.process_log = QPlainTextEdit(readOnly=True)
         self.process_log.setMaximumBlockCount(200)
@@ -504,6 +506,8 @@ class MainWindow(QMainWindow):
         self.eng.save_calibration_button.setEnabled(idle and self.engineering_unlocked)
         self.experiment_panel.set_access(idle=idle, unlocked=self.engineering_unlocked)
         self.mapping_setup_button.setEnabled(idle and self.traceability is not None)
+        self.diagnostic_button.setEnabled(idle and self.records.diagnostics is not None
+                                          and bool(self.capture_row or self.recent))
         self.save_records_button.setEnabled(idle and bool(self.recent))
         self.clear_records_button.setEnabled(idle and bool(self.recent or self.tray_input.text().strip()))
         self.snapshot_button.setEnabled(idle and self.eng.last is not None)
@@ -738,11 +742,22 @@ class MainWindow(QMainWindow):
         row = self.capture_row or next(iter(self.repo.rows(limit=1)), None)
         folder = self.repo.sn_dir
         if row and row["file_prefix"]:
-            folder = self.repo.archive_path(row["file_prefix"], "测试数据").parent
+            folder = self.repo.archived_file(row, "测试数据").parent
         if not folder.is_dir():
             self.statusBar().showMessage(f"尚无按 SN 保存的文件 · {folder}", 6000)
         elif not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder.resolve()))):
             self.statusBar().showMessage(f"无法打开归档目录 · {folder}", 6000)
+
+    def open_diagnostic_waveform(self):
+        archive = self.records.diagnostics
+        row = self.capture_row or next(iter(self.repo.rows(limit=1)), None)
+        if archive is None or row is None or not row["file_prefix"]:
+            return
+        short, bundle = archive.short_path(row), archive.full_bundle(row)
+        if not short.is_file() and bundle is None:
+            self.statusBar().showMessage("诊断波形尚未保存或已超出保留期限", 5000)
+            return
+        DiagnosticDialog(self, row, short, bundle).exec()
 
     @staticmethod
     def export_name(row, kind):

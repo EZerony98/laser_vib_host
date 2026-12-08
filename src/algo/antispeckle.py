@@ -12,14 +12,18 @@ from .v34_params import FROZEN_V34
 FH_COMPARISON = replace(FROZEN_V34, fh_comp_k=0.15)
 
 
-def despeckle_mad(voltage):
-    """Replace only short, interior runs outside the robust voltage envelope."""
+def isolated_spike_runs(voltage):
     center = np.median(voltage)
     deviation = np.abs(voltage - center)
     threshold = 5 * 1.4826 * np.median(deviation)
     starts, stops = np.flatnonzero(np.diff(np.r_[False, deviation > threshold, False])).reshape(-1, 2).T
     keep = (stops - starts <= 5) & (starts > 0) & (stops < len(voltage))
-    starts, stops = starts[keep], stops[keep]
+    return starts[keep], stops[keep], deviation
+
+
+def despeckle_mad(voltage):
+    """Replace only short, interior runs outside the robust voltage envelope."""
+    starts, stops, _ = isolated_spike_runs(voltage)
     cleaned = voltage.copy()
     for offset in range(5):
         active = starts + offset < stops

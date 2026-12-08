@@ -70,6 +70,7 @@ class Repository:
                 ("raw_saved", "INTEGER"), ("spectrum_saved", "INTEGER"),
                 ("file_prefix", "TEXT"), ("raw_calibration", "TEXT"),
                 ("compact_archive", "INTEGER NOT NULL DEFAULT 0"),
+                ("archive_root", "TEXT"),
             ):
                 if name not in columns:
                     db.execute(f"ALTER TABLE runs ADD COLUMN {name} {declaration}")
@@ -109,16 +110,25 @@ class Repository:
     def raw_path(self, run_id):
         return self.path.parent / "raw" / f"run_{run_id}.npz"
 
-    def archive_path(self, prefix, kind):
-        return self.sn_dir / f"{prefix}_{kind}.csv"
+    def archive_path(self, prefix, kind, *, root=None):
+        return (Path(root) if root is not None else self.sn_dir) / f"{prefix}_{kind}.csv"
+
+    def archived_file(self, item, kind):
+        primary = self.archive_path(item["file_prefix"], kind)
+        root = item.get("archive_root")
+        if root:
+            archived = self.archive_path(item["file_prefix"], kind, root=root)
+            if archived.is_file() or not primary.is_file():
+                return archived
+        return primary
 
     def spectrum_path(self, item):
         if item.get("file_prefix"):
-            return self.archive_path(item["file_prefix"], "原始FFT")
+            return self.archived_file(item, "原始FFT")
         return self.path.parent / "raw" / f"spectrum_run_{item['id']}.csv"
 
     def archived_waveform_path(self, item):
-        return self.archive_path(item["file_prefix"], "原始时域")
+        return self.archived_file(item, "原始时域")
 
     def waveform_path(self, run_id):
         return self.path.parent / "raw" / f"waveform_run_{run_id}.csv"
@@ -190,7 +200,7 @@ class Repository:
             db.row_factory = sqlite3.Row
             return [dict(row) for row in db.execute("""
                 SELECT r.id, o.record_id, o.payload, o.status, r.raw_saved, r.spectrum_saved,
-                       r.source, r.file_prefix, r.raw_calibration, r.compact_archive
+                       r.source, r.file_prefix, r.raw_calibration, r.compact_archive, r.archive_root
                 FROM mes_outbox o JOIN runs r ON r.id=o.run_id
                 WHERE o.shared_at IS NULL AND (? IS NULL OR o.run_id=?)
                 ORDER BY o.attempts, o.run_id LIMIT ?
@@ -342,8 +352,25 @@ class Repository:
         with closing(self.connect()) as db, db:
             db.execute("UPDATE runs SET metrics=? WHERE id=?", (row["metrics"], run_id))
         if row["file_prefix"]:
-            path = self.archive_path(row["file_prefix"], "测试数据")
+            path = self.archived_file(row, "测试数据")
             self.write_atomic(path, lambda stream: write_record_csv(stream, (row,)))
+
+    def monthly_archive_rows(self, start, end):
+        with closing(self.connect()) as db:
+            db.row_factory = sqlite3.Row
+            cursor = db.execute("""
+                SELECT r.id, r.file_prefix, r.archive_root, r.raw_saved, r.spectrum_saved,
+                       o.status AS mes_status, r.mode, r.serial, r.output
+                FROM runs r LEFT JOIN mes_outbox o ON o.run_id=r.id
+                WHERE r.time>=? AND r.time<? AND r.file_prefix IS NOT NULL
+                ORDER BY r.id
+            """, (start, end))
+            for row in cursor:
+                yield dict(row)
+
+    def set_archive_root(self, run_id, archive_root):
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE runs SET archive_root=? WHERE id=?", (str(archive_root), run_id))
 
     def rows(self, output="", limit=None, after="", before="", *, after_id=0, mode="", batch_id=None):
         with closing(self.connect()) as db:

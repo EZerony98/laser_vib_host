@@ -23,6 +23,7 @@ LOGGER = logging.getLogger(__name__)
 
 
 def measure(driver, algorithm, cancel, deadline, *, params=FROZEN_V34, on_samples=None, on_retry=None):
+    first = None
     for attempt in (1, 2):
         try:
             T7Driver.check_deadline(cancel, deadline)
@@ -31,15 +32,16 @@ def measure(driver, algorithm, cancel, deadline, *, params=FROZEN_V34, on_sample
             T7Driver.check_deadline(cancel, deadline)
             delay = retry_delay_ms(result.zone, algorithm)
             if attempt == 1 and delay:
+                first = capture, result
                 if on_retry is not None:
                     on_retry(result.zone)
                 if cancel.wait(delay / 1000):
                     raise InterruptedError("补采已取消")
                 continue
         except Exception as exc:
-            return Outcome("RET", attempt, message=str(exc), params=params)
+            return Outcome("RET", attempt, message=str(exc), params=params, first_measurement=first)
         output, reason = disposition(result, attempt, params, final=True)
-        return Outcome(output, attempt, capture, result, message=reason, params=params)
+        return Outcome(output, attempt, capture, result, message=reason, params=params, first_measurement=first)
 
 
 @dataclass(frozen=True)
