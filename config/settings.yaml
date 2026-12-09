@@ -51,6 +51,7 @@ plc_fins:
     plc_heartbeat: {area: DM, address: 3504}
     spectrum_ok_word: {area: DM, address: 3505}
     current_position: {area: DM, address: 3508}
+    motor_half_rpm: {area: DM, address: 3509}  # 寄存器值乘 2 得到 PLC 转速 RPM
 
 algorithm_v34:
   auto_insitu_retest_on_speckle: true  # [0.70<=Sev<1.05 且 FH>=26] 原位延时 0.2s 补采

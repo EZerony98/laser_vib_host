@@ -142,13 +142,14 @@ class TraceabilityTest(unittest.TestCase):
             voltage = np.random.default_rng(34).normal(scale=0.001, size=SAMPLES)
             capture = Capture("AIN3", spectrum, voltage, Calibration(calibration_gain=1.1))
             result = evaluate(spectrum)
-            records.save(identity, Outcome("OK", 1, capture, result), archive=True)
+            records.save(identity, Outcome("OK", 1, capture, result, plc_rpm=18034), archive=True)
             row = self.repo.rows()[0]
             self.assertEqual(row["serial"], "A-SN1")
             report = self.repo.archive_path(row["file_prefix"], "测试数据")
             with report.open(encoding="utf-8-sig", newline="") as stream:
                 saved, = csv.DictReader(stream)
-                self.assertEqual((saved["产品SN"], saved["判定"]), ("A-SN1", "OK"))
+                self.assertEqual((saved["产品SN"], saved["判定"], saved["PLC 转速 (RPM)"]),
+                                 ("A-SN1", "OK", "18034"))
             waveform = self.repo.archived_waveform_path(row)
             self.assertLess(waveform.stat().st_size, 13_000)
             replay = self.repo.capture(row)
@@ -162,6 +163,7 @@ class TraceabilityTest(unittest.TestCase):
             before = service.mapping.pending_uploads(10)
             self.assertEqual(len(before), 1)
             attachments = before[0]["payload"]["measurements"]
+            self.assertEqual(attachments["PLC_RPM"], 18034)
             fft = Path(attachments["raw_spectrum_path"])
             self.assertEqual(fft, self.repo.spectrum_path(row).resolve())
             self.assertTrue(fft.name.startswith("A-SN1_"))

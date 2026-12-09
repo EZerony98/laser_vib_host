@@ -26,7 +26,9 @@ from tests.fixtures.spectra import materialize
 class ExperimentTest(unittest.TestCase):
     def test_profile_roundtrip_revision_and_cross_field_validation(self):
         base = ExperimentProfile()
-        profile = ExperimentProfile(enabled=True, params=V34Params(fh_comp_k=0.15))
+        profile = ExperimentProfile(
+            enabled=True, params=V34Params(fh_comp_k=0.15, fm_norm_min=3.0, fh_norm_min=8.0,
+                                           fu_norm_min=8.0, prioritize_speed_over_soft_loss=True))
         self.assertFalse(base.enable_despeckle)
         self.assertEqual(base.params.speckle_retry_fail_policy, "PASS_BY_SEV")
         self.assertEqual(base.production_params.speckle_retry_fail_policy, "FORCE_NG")
@@ -37,6 +39,12 @@ class ExperimentTest(unittest.TestCase):
             restored = ExperimentProfile.load(path)
             path.write_text(profile.trial_snapshot())
             self.assertEqual(ExperimentProfile.load(path).production_params, FROZEN_V34)
+            legacy = json.loads(base.snapshot())
+            for key in ("fm_norm_min", "fh_norm_min", "fu_norm_min", "prioritize_speed_over_soft_loss"):
+                del legacy["params"][key]
+                del legacy["production_params"][key]
+            path.write_text(json.dumps(legacy))
+            self.assertEqual(ExperimentProfile.load(path), base)
         self.assertEqual(restored, profile)
         self.assertEqual(restored.revision(), profile.revision())
         self.assertNotEqual(restored.revision(), base.revision())

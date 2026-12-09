@@ -359,10 +359,11 @@ class MainWindow(QMainWindow):
         self.update_controls()
 
     def open_settings(self):
-        if not self.engineering_authorized():
+        if not self.configuration_idle():
             return
         self.engineering_button.setChecked(True)
         self.toggle_engineering(True)
+        self.eng.tabs.setTabVisible(self.calibration_tab, True)
         self.eng.tabs.setCurrentIndex(self.calibration_tab)
 
     def open_focus(self):
@@ -466,7 +467,8 @@ class MainWindow(QMainWindow):
             "双击记录可查看已保存的波形和频谱。")
 
     def save_calibration(self, values):
-        if not self.engineering_authorized():
+        if not self.configuration_idle():
+            QMessageBox.information(self, "采集中", "请先停止采集或退出自动化，再保存硬件标定。")
             return
         try:
             calibration = Calibration(**values)
@@ -503,7 +505,7 @@ class MainWindow(QMainWindow):
         for widget in (self.choose_product_button, self.edit_product_button, self.operator_input, self.tray_input,
                        self.serial_input, self.archive_spectrum, self.settings_button, self.prod.log, self.eng.records):
             widget.setEnabled(idle)
-        self.eng.save_calibration_button.setEnabled(idle and self.engineering_unlocked)
+        self.eng.save_calibration_button.setEnabled(idle)
         self.experiment_panel.set_access(idle=idle, unlocked=self.engineering_unlocked)
         self.mapping_setup_button.setEnabled(idle and self.traceability is not None)
         self.diagnostic_button.setEnabled(idle and self.records.diagnostics is not None

@@ -145,6 +145,7 @@ class LiveStation(QThread):
         self.acquisition_request = None
         self.exiting = Event()
         self.retry_request = Event()
+        self.latest_plc: PlcState | None = None
 
     def set_armed(self, setup: AutoSetup | None):
         if setup is not None and self.acquisition_request is not None:
@@ -231,6 +232,10 @@ class LiveStation(QThread):
             driver = self.driver()
 
             def publish(outcome):
+                plc = self.latest_plc
+                if (plc is not None and str(plc.tray) == request.identity.tray
+                        and plc.position == request.identity.position):
+                    outcome = replace(outcome, plc_rpm=plc.rpm)
                 source, detail, run_id = self.records.save(request.identity, outcome,
                                                            archive=request.archive, mode="manual")
                 self.manual_captured.emit(source, detail, replace(outcome, run_id=run_id))
@@ -308,7 +313,7 @@ class LiveStation(QThread):
                 auto.faulted = False
             last_setup = setup
             try:
-                plc = auto.io.read()
+                plc = self.latest_plc = auto.io.read()
                 now = monotonic()
                 if plc.heartbeat != remote_heartbeat:
                     remote_heartbeat = plc.heartbeat
@@ -327,7 +332,7 @@ class LiveStation(QThread):
                           is_requested=lambda: self.auto_setup is setup and not self.exiting.is_set(),
                           retry_requested=retry)
             except Exception as exc:
-                plc = None
+                plc = self.latest_plc = None
                 remote_heartbeat = None
                 if auto.armed:
                     if self.auto_setup is None:

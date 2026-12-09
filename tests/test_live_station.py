@@ -198,8 +198,8 @@ class FinsAutomationTest(unittest.TestCase):
         self.jobs.append(Future())
         return self.jobs[-1]
 
-    def step(self, status=PLC_READY, position=1, time=0, tray=101, retry=False):
-        self.plc = PlcState(tray, status, position, 12)
+    def step(self, status=PLC_READY, position=1, time=0, tray=101, retry=False, *, half_rpm=None):
+        self.plc = PlcState(tray, status, position, 12, half_rpm)
         self.auto.tick(self.plc, self.setup, True, time, retry_requested=retry)
 
     def bind_tray(self, cycle, loaded_at):
@@ -247,7 +247,7 @@ class FinsAutomationTest(unittest.TestCase):
             final = measure(driver, SETTINGS["algorithm_v34"], cancel, monotonic() + 8.5)
         self.assertEqual(driver.acquire.call_count, 2)
         self.jobs[-1].set_result(final)
-        self.step(position=2, time=10.5)
+        self.step(position=2, time=10.5, half_rpm=0)
 
         # The prior OK bit stays set and the NG bit stays clear.
         self.assertEqual(self.writes[-2:], [("spectrum_ok_word", 1 << 1), ("pc_command_word", PC_DONE)])
@@ -257,6 +257,7 @@ class FinsAutomationTest(unittest.TestCase):
         self.assertIsNone(self.auto.retest)
         row = self.repo.rows(limit=1)[0]
         self.assertEqual((row["position"], row["output"], row["attempts"]), (2, "NG", 2))
+        self.assertEqual(json.loads(row["metrics"])["PLC_RPM"], 0)
         self.assertIn("未启转或转速偏离", row["detail"])
         self.assertIn("原位重测后仍异常", row["detail"])
 
@@ -465,7 +466,9 @@ class FinsTransportTest(unittest.TestCase):
             local.bind(("127.0.0.1", 0))
             local.settimeout(2)
             config = dict(SETTINGS["plc_fins"], host="127.0.0.1", port=local.getsockname()[1])
-            memory = {3008: 123, 3501: PLC_READY, 3504: 99, 3508: 3}
+            config["addresses"] = {key: value for key, value in config["addresses"].items()
+                                   if key != "motor_half_rpm"}
+            memory = {3008: 123, 3501: PLC_READY, 3504: 99, 3508: 3, 3509: 9017}
 
             def server():
                 for _ in range(4):
@@ -483,7 +486,9 @@ class FinsTransportTest(unittest.TestCase):
             thread.start()
             with FinsUdpClient.from_config(config) as client:
                 legacy = LegacyFins(client, config)
-                self.assertEqual(legacy.read(), PlcState(123, PLC_READY, 3, 99))
+                state = legacy.read()
+                self.assertEqual(state, PlcState(123, PLC_READY, 3, 99, 9017))
+                self.assertEqual(state.rpm, 18034)
                 legacy.write("spectrum_ok_word", 8)
                 legacy.write("pc_command_word", PC_DONE)
             thread.join(timeout=2)
@@ -579,6 +584,21 @@ class LiveWindowTest(unittest.TestCase):
                     trial = ExperimentProfile(enabled=True,
                                               params=V34Params(fh_comp_k=.15, speckle_retry_fail_policy="PASS_BY_SEV"))
                     with patch.dict(os.environ, {"SPECTRUM_ENGINEERING_PASSWORD": ""}):
+                        window.cal_path = Path(folder) / "calibration.json"
+                        window.settings_button.click()
+                        self.assertTrue(window.eng.tabs.isTabVisible(window.calibration_tab))
+                        self.assertEqual(window.eng.tabs.currentIndex(), window.calibration_tab)
+                        self.assertFalse(window.engineering_unlocked)
+                        self.assertTrue(window.eng.save_calibration_button.isEnabled())
+                        window.eng.gain.setValue(1.125)
+                        window.eng.save_calibration_button.click()
+                        self.assertEqual(json.loads(window.cal_path.read_text())["calibration_gain"], 1.125)
+                        self.assertEqual(window.live.calibration.calibration_gain, 1.125)
+                        window.manual_active = True
+                        window.update_controls()
+                        self.assertFalse(window.eng.save_calibration_button.isEnabled())
+                        window.manual_active = False
+                        window.update_controls()
                         window.save_experiment_profile(trial)
                     self.assertFalse(window.experiment_path.exists())
                     prompt.assert_not_called()
@@ -599,8 +619,26 @@ class LiveWindowTest(unittest.TestCase):
                     self.assertEqual((outcome.output, outcome.params), ("OK", trial.params))
                     window.save_experiment_profile(ExperimentProfile())
                     self.assertEqual(window.live.records.experiment.production_params, trial.params)
-                    window.restore_factory_profile()
+                    panel = window.experiment_panel
+                    panel.values["fh_comp_k"].setValue(.125)
+                    panel.gain_preset.click()
+                    self.assertEqual(window.live.records.experiment.production_params, trial.params)
+                    self.assertEqual([panel.values[key].value() for key in ("fm_norm_min", "fh_norm_min", "fu_norm_min",
+                                                                           "fm_loss_hard", "fh_comp_k")],
+                                     [3.0, 8.0, 8.0, .20, .125])
+                    self.assertTrue(panel.prioritize_speed.isChecked())
+                    self.assertEqual(panel.policy.currentData(), "PASS_BY_SEV")
+                    panel.request_save(panel.activate_requested)
+                    profile = ExperimentProfile.load(window.experiment_path)
+                    self.assertEqual(profile.production_params, window.live.records.experiment.production_params)
+                    self.assertEqual(profile.production_params.fm_norm_min, 3.0)
+                    self.assertEqual(profile.production_params.fh_norm_min, 8.0)
+                    self.assertEqual(profile.production_params.fu_norm_min, 8.0)
+                    self.assertTrue(profile.production_params.prioritize_speed_over_soft_loss)
+                    panel.reset.click()
                     self.assertEqual(ExperimentProfile.load(window.experiment_path), ExperimentProfile())
+                    self.assertEqual(panel.values["fm_norm_min"].value(), 0.0)
+                    self.assertFalse(panel.prioritize_speed.isChecked())
                     self.assertEqual(window.live.measure(Event(), monotonic() + 8.5).output, "NG")
                     window.toggle_engineering(False)
                     self.assertFalse(window.engineering_unlocked)
@@ -626,7 +664,7 @@ class LiveWindowTest(unittest.TestCase):
 
         app = QApplication.instance() or QApplication([])
         cfg = deepcopy(SETTINGS)
-        memory = {3008: 108, 3501: PLC_READY, 3504: 1, 3508: 4}
+        memory = {3008: 108, 3501: PLC_READY, 3504: 1, 3508: 4, 3509: 500}
         traffic = []
 
         class Plc:
@@ -650,6 +688,7 @@ class LiveWindowTest(unittest.TestCase):
 
             def acquire(self, **kwargs):
                 kwargs["on_samples"](np.zeros(20_000))
+                memory[3509] = 8997
                 return Capture("LabJack T7 AIN3", spectrum, np.zeros(300_000), self.calibration)
 
         def factory(config, daq, calibration, records, parent):
@@ -684,6 +723,8 @@ class LiveWindowTest(unittest.TestCase):
                 assert len(rows) == 1, traffic
                 self.assertIn("托盘 108 / 点位 4", rows[0]["source"])
                 self.assertEqual(rows[0]["output"], "OK")
+                self.assertEqual(json.loads(rows[0]["metrics"])["PLC_RPM"], 17994)
+                self.assertIn("17,994 RPM", window.prod.metrics.text())
                 self.assertIn("缺少产品 SN，文件按无SN归档", rows[0]["detail"])
                 index = traffic.index((3505, 1 << 4))
                 self.assertEqual(traffic[index + 1], (3500, PC_DONE))

@@ -76,7 +76,8 @@ def check_hardware(config):
     def read_plc():
         with FinsUdpClient.from_config(plc_cfg) as client:
             state = LegacyFins(client, plc_cfg).read()
-        return f"托盘 {state.tray}，点位 {state.position}，状态字 0x{state.status:04X}，心跳 {state.heartbeat}"
+        return (f"托盘 {state.tray}，点位 {state.position}，PLC 转速 {state.rpm} RPM，"
+                f"状态字 0x{state.status:04X}，心跳 {state.heartbeat}")
 
     def read_t7():
         return T7Driver(daq_cfg).probe()

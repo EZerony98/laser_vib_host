@@ -17,6 +17,11 @@ class PlcState:
     status: int
     position: int
     heartbeat: int
+    half_rpm: int | None = None
+
+    @property
+    def rpm(self):
+        return 2 * self.half_rpm if self.half_rpm is not None else None
 
     @property
     def ready(self):
@@ -40,10 +45,12 @@ class LegacyFins:
         self.client = client
         self.addresses = {key: (value["area"], value["address"])
                           for key, value in config["addresses"].items()}
+        self.addresses.setdefault("motor_half_rpm", ("DM", 3509))
 
     def read(self):
         tray = self.client.read_words(*self.addresses["tray_id"], 1)[0]
-        fields = [self.addresses[key] for key in ("plc_status_word", "current_position", "plc_heartbeat")]
+        names = ("plc_status_word", "current_position", "plc_heartbeat", "motor_half_rpm")
+        fields = [self.addresses[key] for key in names]
         if len({area for area, _ in fields}) == 1:
             first = min(addr for _, addr in fields)
             last = max(addr for _, addr in fields)
@@ -66,6 +73,7 @@ class Outcome:
     run_id: int | None = None
     params: V34Params = FROZEN_V34
     first_measurement: tuple | None = None
+    plc_rpm: int | None = None
 
 
 @dataclass(frozen=True)
@@ -397,7 +405,7 @@ class Automation:
         if not running.future.done():
             return
 
-        outcome = running.future.result()
+        outcome = replace(running.future.result(), plc_rpm=plc.rpm)
         identity = RunIdentity(self.batch.model, self.batch.operator, str(self.batch.tray),
                                running.position, batch_id=self.batch.id)
         try:

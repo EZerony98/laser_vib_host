@@ -17,6 +17,7 @@ REPORT_FIELDS = {
     "result_category": "结果分类", "result_reason": "分类原因", "production_profile": "生产参数版本",
     "production_settings": "生产参数摘要",
     "trial_profile": "试验参数版本", "trial_settings": "试验参数", "trial_status": "试验状态",
+    "PLC_RPM": "PLC 转速 (RPM)",
 }
 TRIAL_METRICS = ("trial_zone", "trial_sev", "trial_result", "clean_zone", "clean_result",
                  "FM_clean", "FH_clean", "Sev_clean", "spikes_replaced", "Env_BPFO", "Env_BPFI", "Env_BSF", "Env_Max",

@@ -37,7 +37,7 @@ def disposition(result, attempts, params=FROZEN_V34, *, final=False):
 REASONS = {
     Zone.OK: "合格放行",
     Zone.NG: "不良判退",
-    Zone.SPEED: "未启转或转速偏离",
+    Zone.SPEED: "未启转或转速偏离，检查驱动供电和转速",
     Zone.WARNING: "临界预警",
     Zone.SPECKLE: "高散斑",
     Zone.LOSS: "无回光，检查激光对准",

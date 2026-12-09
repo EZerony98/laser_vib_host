@@ -122,7 +122,7 @@ class EngineeringView(QWidget):
             self.date_enabled.toggled.connect(edit.setEnabled)
         self.date_enabled.toggled.connect(lambda: self.filter_changed.emit())
         history.addLayout(filters)
-        self.records = table(("时间", "来源", "判定", "Sev"))
+        self.records = table(("时间", "来源", "判定", "PLC 转速 (RPM)", "Sev"))
         history.addWidget(self.records)
         self.button(history, "导出当前结果 Excel", lambda: self.export_requested.emit())
         settings = self.tab("硬件标定")
@@ -332,5 +332,10 @@ class EngineeringView(QWidget):
                 self.last_day.date().addDays(1).toString("yyyy-MM-dd"))
 
     def refresh_history(self, rows):
-        fill_table(self.records, [(r["time"], r["source"], r["output"],
-                    f"{m['Sev_34']:.3f}×" if (m := json.loads(r["metrics"])) else "—") for r in rows])
+        values = []
+        for row in rows:
+            metrics = json.loads(row["metrics"])
+            severity = metrics.get("Sev_34")
+            values.append((row["time"], row["source"], row["output"], metrics.get("PLC_RPM", "—"),
+                           f"{severity:.3f}×" if severity is not None else "—"))
+        fill_table(self.records, values)

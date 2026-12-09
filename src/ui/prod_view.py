@@ -68,7 +68,7 @@ class ProductionView(QWidget):
         toolbar.addWidget(self.shift)
         layout.addLayout(toolbar)
         self.log = table(("时间", "型号", "托盘", "点位", "产品 SN", "RMS", "峰峰值",
-                          "1X", "Sev", "次数", "结果", "分类", "判定依据"))
+                          "1X", "PLC 转速 (RPM)", "Sev", "次数", "结果", "分类", "判定依据"))
         self.log.setMinimumHeight(96)
         layout.addWidget(self.log, 1)
         self.paint_verdict("WAIT")
@@ -84,9 +84,13 @@ class ProductionView(QWidget):
     def show_result(self, outcome, detail):
         self.paint_verdict(outcome.output, detail)
         result = outcome.result
+        readings = []
         if result is not None:
-            self.metrics.setText(f"Sev {result.severity:.3f}×   ·   {result.f1x*60:,} RPM   ·   "
-                                 f"FM {result.fm:.2f} / FH {result.fh:.2f}")
+            readings.extend((f"Sev {result.severity:.3f}×", f"1X 推算 {result.f1x*60:,} RPM",
+                             f"FM {result.fm:.2f} / FH {result.fh:.2f}"))
+        if outcome.plc_rpm is not None:
+            readings.append(f"PLC {outcome.plc_rpm:,} RPM")
+        self.metrics.setText("   ·   ".join(readings))
 
     def refresh(self, records, stats):
         total, ok, ng, direct, ret, categories = stats
@@ -102,10 +106,11 @@ class ProductionView(QWidget):
             rms, vpp = metrics.get("RMS"), metrics.get("Vpp")
             fields = (f"{rms:.2f}", f"{vpp:.2f}") if rms is not None else ("—", "—")
             shaft = metrics.get("F1X")
+            plc_rpm = metrics.get("PLC_RPM")
             severity = metrics.get("Sev_34")
             rows.append((row["time"].replace("T", " "), row["model"], row["tray"], row["position"] or "",
                          row["serial"], *fields, f"{shaft} Hz" if shaft is not None else "—",
-                         f"{severity:.3f}" if severity is not None else "—",
+                         plc_rpm if plc_rpm is not None else "—", f"{severity:.3f}" if severity is not None else "—",
                          row["attempts"], row["output"], CATEGORY_LABELS[recorded_category(row["output"], metrics)],
                          row["detail"]))
         fill_table(self.log, rows)

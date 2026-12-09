@@ -110,6 +110,8 @@ class StationRecords:
         metrics.update(production_profile=outcome.params.revision(), production_settings=outcome.params.snapshot(),
                        production_ng_threshold=outcome.params.sev_ng_threshold,
                        result_category=result_category(outcome.output, zone), result_reason=reason)
+        if outcome.plc_rpm is not None:
+            metrics["PLC_RPM"] = outcome.plc_rpm
         if zone is not None:
             metrics["v34_zone"] = zone.value
         if not serial:

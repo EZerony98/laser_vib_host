@@ -16,6 +16,9 @@ LIMITS = {
     "sn_c_add": ("Reg F 阻尼", 0.5, 20.0),
     "sn_min_mid": ("Reg F 中频软下限", 0.5, 20.0),
     "sn_min_high": ("Reg F 高频软下限", 0.5, 20.0),
+    "fm_norm_min": ("FM 归一化软下限", 0.0, 20.0),
+    "fh_norm_min": ("FH 归一化软下限", 0.0, 30.0),
+    "fu_norm_min": ("FU 归一化软下限", 0.0, 30.0),
     "fh_comp_k": ("FH 补偿系数 k", 0.0, 0.30),
 }
 SPECKLE_POLICIES = {"FORCE_NG": "判 NG", "RET_ALARM": "测量异常待复核", "PASS_BY_SEV": "按复测 Sev 判定"}
@@ -38,6 +41,10 @@ class V34Params:
     rule_enabled: tuple[bool, ...] = (True,) * 6
     rule_scale: tuple[float, ...] = (1.0,) * 6
     speckle_retry_fail_policy: str = "FORCE_NG"
+    fm_norm_min: float = 0.0
+    fh_norm_min: float = 0.0
+    fu_norm_min: float = 0.0
+    prioritize_speed_over_soft_loss: bool = False
 
     def __post_init__(self):
         for key, (label, lo, hi) in LIMITS.items():
@@ -47,7 +54,9 @@ class V34Params:
             object.__setattr__(self, key, float(value))
         if self.sev_warn_threshold >= self.sev_ng_threshold or self.sev_speckle_floor >= self.sev_ng_threshold:
             raise ValueError("预警和高散斑下限须小于直判 NG 门限")
-        if self.fm_loss_hard > self.fm_loss_soft:
+        if type(self.prioritize_speed_over_soft_loss) is not bool:
+            raise ValueError("未启转优先于弱回光提示须为布尔值")
+        if not self.prioritize_speed_over_soft_loss and self.fm_loss_hard > self.fm_loss_soft:
             raise ValueError("无回光硬下限须小于或等于弱回光联合下限")
         switches, scales = tuple(self.rule_enabled), tuple(self.rule_scale)
         if len(switches) != 6 or not all(type(value) is bool for value in switches) or not any(switches):

@@ -64,7 +64,9 @@ class Result:
 
 def classify(fm, fh, a300, a600, f1x, severity, params: V34Params = FROZEN_V34):
     spin = max(a300, a600)
-    if fm < params.fm_loss_hard or (fm < params.fm_loss_soft and spin < params.spin_min_amp):
+    soft_loss = (not params.prioritize_speed_over_soft_loss
+                 and fm < params.fm_loss_soft and spin < params.spin_min_amp)
+    if fm < params.fm_loss_hard or soft_loss:
         return Zone.LOSS
     if fm >= params.floor_saturation_max or fh >= params.floor_saturation_max:
         return Zone.DEFOCUS
@@ -101,9 +103,12 @@ def evaluate(spectrum: Spectrum, params: V34Params = FROZEN_V34) -> Result:
     damping = params.sn_c_add
     floor = np.where(FREQUENCY < 10000, params.sn_min_mid, params.sn_min_high)
     sn = ((full + damping) / np.maximum(bg + damping, floor)).astype(np.float32)
-    mid = (full / (fm + 5)).astype(np.float32)
-    floors = np.where(FREQUENCY < 10000, fm, np.where(FREQUENCY < 17000, fh, fu))
-    local = (full / (floors + 5)).astype(np.float32)
+    fm_eff = max(fm, params.fm_norm_min)
+    fh_eff = max(fh, params.fh_norm_min)
+    fu_eff = max(fu, params.fu_norm_min)
+    mid = (full / (fm_eff + 5.0)).astype(np.float32)
+    floors = np.where(FREQUENCY < 10000, fm_eff, np.where(FREQUENCY < 17000, fh_eff, fu_eff))
+    local = (full / (floors + 5.0)).astype(np.float32)
     for values in (sn, mid, local):
         values[EXCLUDED] = 0
 
