@@ -567,9 +567,30 @@ class MainWindow(QMainWindow):
             state = self.live_state
             if not state or not state.device_ready or not state.plc or state.plc.fault or state.plc.complete:
                 return
+            plc = state.plc
+            try:
+                batch = self.repo.open_batch(plc.tray) if plc.tray > 0 else None
+            except sqlite3.Error as exc:
+                QMessageBox.warning(self, "读取托盘断点失败", str(exc))
+                return
+            interruption = None
+            limit = self.config["plc_fins"]["positions_per_tray"]
+            if (batch is not None and batch.model == self.product and batch.pending is not None
+                    and batch.pending < limit and plc.at_position(batch.tray, batch.pending + 1)):
+                answer = QMessageBox.question(
+                    self, "确认从当前点位继续",
+                    f"托盘 {plc.tray} 的 {batch.pending} 号检测中断，PLC 报告 {plc.position} 号已到位。\n\n"
+                    f"选择「是」将把 {batch.pending} 号登记为中断未测，并从 {plc.position} 号开始。"
+                    f"如需补测 {batch.pending} 号，请选「否」，待该点重新到位后进入自动化。",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No,
+                )
+                if answer != QMessageBox.StandardButton.Yes:
+                    return
+                interruption = (batch.id, batch.pending)
             self.manual_tray_edited = False
-            self.tray_input.setText(str(state.plc.tray) if state.plc.tray else "")
-            setup = AutoSetup(self.product, self.operator_input.text().strip(), self.archive_spectrum.isChecked())
+            self.tray_input.setText(str(plc.tray) if plc.tray else "")
+            setup = AutoSetup(self.product, self.operator_input.text().strip(), self.archive_spectrum.isChecked(),
+                              confirmed_interruption=interruption)
             if self.live.set_armed(setup):
                 self.view_batch = None
                 self.view_mark = self.repo.last_id()
@@ -615,7 +636,10 @@ class MainWindow(QMainWindow):
             self.refresh_mapping_status()
         if state.armed or self.view_batch is not None:
             limit = self.config["plc_fins"]["positions_per_tray"]
-            self.prod.progress.setText(f"频谱完成 {state.tested}   跑合跳过 {state.skipped}   托盘共 {limit}")
+            progress = f"频谱完成 {state.tested}   跑合跳过 {state.skipped}"
+            if state.interrupted:
+                progress += f"   中断未测 {state.interrupted}"
+            self.prod.progress.setText(f"{progress}   托盘共 {limit}")
 
         note = state.note or "手动采集 / 进入自动化"
         if state.faulted and (not previous or not previous.faulted) and not self.manual_active:

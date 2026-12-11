@@ -1,10 +1,13 @@
 """The previous spectrum station's maintained per-position FINS handshake."""
 from dataclasses import dataclass, replace
+import logging
 import sqlite3
 from threading import Event
 
 from src.algo.v34_params import FROZEN_V34, V34Params
 from src.storage.sqlite_repo import RunIdentity
+
+LOGGER = logging.getLogger(__name__)
 
 PC_START, PC_STOP, PC_DONE, PC_FAULT = (1, 2, 4, 8)
 PLC_EMERGENCY, PLC_READY, PLC_COMPLETE, PLC_FAULT = (1, 2, 4, 8)
@@ -39,6 +42,10 @@ class PlcState:
             return "PLC 故障"
         return ""
 
+    def at_position(self, tray, position):
+        return (self.ready and not (self.complete or self.fault)
+                and self.tray == tray and self.position == position)
+
 
 class LegacyFins:
     def __init__(self, client, config):
@@ -60,7 +67,10 @@ class LegacyFins:
         return PlcState(tray, *(self.client.read_words(area, addr, 1)[0] for area, addr in fields))
 
     def write(self, key, value):
-        self.client.write_words(*self.addresses[key], [value])
+        area, address = self.addresses[key]
+        self.client.write_words(area, address, [value])
+        if key == "pc_command_word":
+            LOGGER.info("FINS 写入 %s%d = %d", area, address, value)
 
 
 @dataclass(frozen=True)
@@ -81,6 +91,7 @@ class AutoSetup:
     model: str
     operator: str
     archive: bool
+    confirmed_interruption: tuple[int, int] | None = None  # 批次 ID、未完成点位
 
 
 @dataclass
@@ -152,11 +163,13 @@ class Automation:
         self.armed = self.paused = False
         self.faulted = fault
         self.note = message
+        self.resume_since = None
         self.done_at = None
         self.retest = None
         self.cancel_capture()
 
     def pause(self, message):
+        self.resume_since = None
         if not self.armed:
             return
         if not self.paused:
@@ -165,7 +178,6 @@ class Automation:
             self.restore_mask = True
             self.pending_command = 0
         self.paused = True
-        self.resume_since = None
         self.note = f"自动化暂停 · {message}"
 
     def resume_ready(self, plc, device_ready, now):
@@ -188,9 +200,11 @@ class Automation:
     def tick(self, plc, setup, device_ready, now, *, is_requested=None, retry_requested=False):
         self.flush_command()
         if setup is None:
+            self.resume_since = None
             if self.armed:
                 self.stop("已退出自动化", fault=False)
         elif plc.fault:
+            self.resume_since = None
             if self.armed:
                 self.pause(plc.fault)
             else:
@@ -217,32 +231,73 @@ class Automation:
         return self.records.repo.begin_batch(batch.tray, setup.model, setup.operator,
                                              mapping_cycle=cycle, replaces=batch.id)
 
+    def confirmed_resume_ready(self, batch, plc, setup, now):
+        if (batch is None or batch.model != setup.model or batch.pending is None
+                or setup.confirmed_interruption != (batch.id, batch.pending)):
+            self.resume_since = None
+            self.note = "确认时的托盘断点已改变，请重新进入自动化核对"
+            return False
+        target = batch.pending + 1
+        if target > self.limit or not plc.at_position(batch.tray, target):
+            self.resume_since = None
+            self.note = f"托盘 {batch.tray} 等待已确认的点位 {target} 到位 · PLC 当前点位 {plc.position}"
+            return False
+        if self.records.available_mapping_cycle(batch.tray, after=batch.started) is not None:
+            self.resume_since = None
+            self.note = f"托盘 {batch.tray} 有新跑合批次，重新进入自动化并等点位 1 到位"
+            return False
+        if self.resume_since is None:
+            self.resume_since = now
+        self.note = f"托盘 {batch.tray} · 核对点位 {target} 持续到位"
+        if now - self.resume_since < self.resume_stable_sec:
+            return False
+        if not self.io.read().at_position(batch.tray, target):
+            self.resume_since = None
+            return False
+        return True
+
     def advance(self, plc, setup, device_ready, now, is_requested, retry_requested):
         replacement = None
+        interrupted_position = None
         if not self.armed:
             if not device_ready or self.worker_busy:
+                self.resume_since = None
                 self.note = "等待 LabJack 连接"
                 return
             if plc.complete:
+                self.resume_since = None
                 self.note = "等待 PLC 复位整托完成信号"
                 return
-            if plc.tray > 0:
-                saved = self.records.repo.open_batch(plc.tray)
-                if self.returned_to_first_position(saved, plc):
-                    replacement = self.replace_batch(saved, setup, is_requested)
-                    if replacement is None:
-                        return
-                elif saved is not None and saved.pending not in (None, plc.position):
-                    self.note = (f"托盘 {plc.tray} 等待原点位 {saved.pending} 重测"
-                                 f" · PLC 当前点位 {plc.position}")
+            saved = self.records.repo.open_batch(plc.tray) if plc.tray > 0 else None
+            if setup.confirmed_interruption is not None:
+                if not self.confirmed_resume_ready(saved, plc, setup, now):
                     return
-            self.command(0)
+                interrupted_position = saved.pending
+            elif self.returned_to_first_position(saved, plc):
+                replacement = self.replace_batch(saved, setup, is_requested)
+                if replacement is None:
+                    return
+            elif saved is not None and saved.pending not in (None, plc.position):
+                self.note = (f"托盘 {plc.tray} 等待原点位 {saved.pending} 重测"
+                             f" · PLC 当前点位 {plc.position}")
+                if saved.pending < self.limit and plc.at_position(plc.tray, saved.pending + 1):
+                    self.note += " · 可退出后重新进入并确认当前点位"
+                return
+            self.resume_since = None
+            if is_requested is not None and not is_requested():
+                return
+            if interrupted_position is not None:
+                replacement = self.records.repo.advance_interrupted_position(saved)
             self.armed = True
             self.faulted = False
             self.batch = replacement
             self.restore_mask = replacement is not None
             self.tray_complete = False
             self.saved_path = None
+            self.command(0)
+            if interrupted_position is not None and not self.io.read().at_position(plc.tray, plc.position):
+                self.pause("PLC 点位已改变，等待确认后的点位重新到位")
+                return
         elif not self.tray_complete and not self.worker_busy and self.returned_to_first_position(self.batch, plc):
             self.resume_since = None
             if not self.restore_mask or self.done_at is not None:
@@ -311,6 +366,8 @@ class Automation:
         if self.batch.pending is not None and (plc.complete or self.batch.pending != plc.position):
             self.note = (f"托盘 {self.batch.tray} 等待原点位 {self.batch.pending} 重测"
                          f" · PLC 当前点位 {plc.position}")
+            if self.batch.pending < self.limit and plc.at_position(tray, self.batch.pending + 1):
+                self.note += " · 可退出后重新进入并确认当前点位"
             return
         if self.restore_mask:
             self.io.write("spectrum_ok_word", self.mask)
@@ -324,13 +381,16 @@ class Automation:
             self.command(PC_DONE)
             self.done_at = plc.position
             self.note = f"点位 {plc.position} 已完成，等待 PLC 确认"
-        elif self.batch.pending not in (None, plc.position) or plc.position in self.batch.skipped(self.limit):
+        elif plc.position in self.batch.interrupted or plc.position in self.batch.skipped(self.limit):
             self.stop(f"PLC 点位 {plc.position} 与托盘断点不符，请确认点位后重新进入自动化", fault=True)
         else:
             self.retest_rounds = 0
             self.start_position(plc.position, now, is_requested)
-            if replacement is not None and self.running is not None:
-                self.note += " · 已切换到新跑合批次"
+            if self.running is not None:
+                if interrupted_position is not None:
+                    self.note += f" · 点位 {interrupted_position} 已登记为中断未测"
+                elif replacement is not None:
+                    self.note += " · 已切换到新跑合批次"
 
     def hold_for_retest(self, reason, now, *, automatic=False):
         position = self.running.position
@@ -392,7 +452,10 @@ class Automation:
             self.stop(f"整托 CSV 保存失败 · {exc}", fault=True)
             return
         self.tray_complete = True
-        self.note = f"整托完成 · 实测 {len(self.batch.results)} / 跑合跳过 {len(skipped)} · 记录已保存"
+        self.note = f"整托完成 · 实测 {len(self.batch.results)} / 跑合跳过 {len(skipped)}"
+        if self.batch.interrupted:
+            self.note += f" / 中断未测 {len(self.batch.interrupted)}"
+        self.note += " · 记录已保存"
 
     def check_running(self, plc, setup, now, is_requested):
         running = self.running
@@ -403,6 +466,8 @@ class Automation:
             self.hold_for_retest("V3.4 测试超过 8.5 s", now)
             return
         if not running.future.done():
+            return
+        if is_requested is not None and not is_requested():
             return
 
         outcome = replace(running.future.result(), plc_rpm=plc.rpm)
@@ -442,5 +507,4 @@ class Automation:
         self.note = f"点位 {running.position} 已完成，等待 PLC 确认"
 
     def at_position(self, plc, position):
-        return (plc.ready and not (plc.complete or plc.fault) and
-                plc.tray == self.batch.tray and plc.position == position)
+        return plc.at_position(self.batch.tray, position)

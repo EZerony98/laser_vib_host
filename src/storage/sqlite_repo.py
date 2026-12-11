@@ -2,7 +2,7 @@ import json
 from collections import Counter
 import os
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 import re
@@ -44,10 +44,12 @@ class TrayBatch:
     started: str
     pending: int | None
     results: dict[int, str]
+    interrupted: tuple[int, ...] = ()
 
     def skipped(self, limit, *, finished=False):
         frontier = limit + 1 if finished else max(self.pending or 0, *self.results, 0)
-        return tuple(position for position in range(1, frontier) if position not in self.results)
+        return tuple(position for position in range(1, frontier)
+                     if position not in self.results and position not in self.interrupted)
 
 
 class Repository:
@@ -90,6 +92,8 @@ class Repository:
             batch_columns = {column[1] for column in db.execute("PRAGMA table_info(tray_batches)")}
             if "mapping_cycle" not in batch_columns:
                 db.execute("ALTER TABLE tray_batches ADD COLUMN mapping_cycle TEXT")
+            if "interrupted_positions" not in batch_columns:
+                db.execute("ALTER TABLE tray_batches ADD COLUMN interrupted_positions TEXT NOT NULL DEFAULT '[]'")
             db.executescript("""
                 CREATE UNIQUE INDEX IF NOT EXISTS one_batch_per_mapping ON tray_batches(mapping_cycle);
                 CREATE TABLE IF NOT EXISTS mes_outbox (
@@ -150,13 +154,14 @@ class Repository:
     @staticmethod
     def _open_batch(db, tray):
         row = db.execute(
-            "SELECT id,tray,model,operator,started,pending FROM tray_batches WHERE tray=? AND finished IS NULL",
+            """SELECT id,tray,model,operator,started,pending,interrupted_positions
+               FROM tray_batches WHERE tray=? AND finished IS NULL""",
             (tray,)).fetchone()
         if row is None:
             return None
         results = dict(db.execute(
             "SELECT position,output FROM runs WHERE batch_id=? AND output IN ('OK','NG')", (row[0],)))
-        return TrayBatch(*row, results)
+        return TrayBatch(*row[:-1], results, tuple(json.loads(row[-1])))
 
     def begin_batch(self, tray, model, operator, *, mapping_cycle=None, replaces=None):
         with closing(self.connect()) as db, db:
@@ -185,6 +190,20 @@ class Repository:
                 (position, batch_id, position)).rowcount
             if changed != 1:
                 raise ValueError("托盘断点已改变，无法开始采集")
+
+    def advance_interrupted_position(self, batch):
+        if batch.pending is None:
+            raise ValueError("托盘没有待处理的中断点位")
+        position = batch.pending + 1
+        interrupted = (*batch.interrupted, batch.pending)
+        with closing(self.connect()) as db, db:
+            changed = db.execute(
+                """UPDATE tray_batches SET pending=?, interrupted_positions=?
+                   WHERE id=? AND pending=? AND finished IS NULL""",
+                (position, json.dumps(interrupted), batch.id, batch.pending)).rowcount
+            if changed != 1:
+                raise ValueError("托盘断点已改变，请重新核对点位")
+        return replace(batch, pending=position, interrupted=interrupted)
 
     def mapping_cycle(self, batch_id):
         with closing(self.connect()) as db:

@@ -123,6 +123,7 @@ class StationState:
     saved_path: str
     note: str
     retry_ready: bool = False
+    interrupted: int = 0
 
 
 class LiveStation(QThread):
@@ -314,6 +315,10 @@ class LiveStation(QThread):
             last_setup = setup
             try:
                 plc = self.latest_plc = auto.io.read()
+                last_plc = previous.plc if previous is not None else None
+                if (last_plc is None or (plc.tray, plc.position, plc.status) !=
+                        (last_plc.tray, last_plc.position, last_plc.status)):
+                    LOGGER.info("FINS 读取：托盘 %d · 点位 %d · 状态字 0x%04X", plc.tray, plc.position, plc.status)
                 now = monotonic()
                 if plc.heartbeat != remote_heartbeat:
                     remote_heartbeat = plc.heartbeat
@@ -334,11 +339,11 @@ class LiveStation(QThread):
             except Exception as exc:
                 plc = self.latest_plc = None
                 remote_heartbeat = None
-                if auto.armed:
-                    if self.auto_setup is None:
+                if self.auto_setup is None:
+                    if auto.armed:
                         auto.stop("已退出自动化", fault=False)
-                    else:
-                        auto.pause(f"PLC 通信中断 · {exc}")
+                else:
+                    auto.pause(f"PLC 通信中断 · {exc}")
                 client.close()
                 note = auto.note if auto.paused else f"PLC 通信中断 · {exc}"
             else:
@@ -356,7 +361,8 @@ class LiveStation(QThread):
                                    auto.done_at is not None, batch.id if batch else None,
                                    len(batch.results) if batch else 0,
                                    len(batch.skipped(auto.limit, finished=auto.tray_complete)) if batch else 0,
-                                   str(auto.saved_path or ""), note, retry_ready)
+                                   str(auto.saved_path or ""), note, retry_ready,
+                                   len(batch.interrupted) if batch else 0)
             if current != previous:
                 if note and (previous is None or note != previous.note):
                     LOGGER.info("%s", note)

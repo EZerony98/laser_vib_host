@@ -1,5 +1,6 @@
 from concurrent.futures import Future
 import csv
+from dataclasses import replace
 from datetime import datetime, timedelta
 import json
 from tempfile import TemporaryDirectory
@@ -332,6 +333,60 @@ class FinsAutomationTest(unittest.TestCase):
         self.assertIn("等待原点位 1", self.auto.note)
         self.step(position=1, time=7)
         self.assertEqual(self.writes[-1], ("pc_command_word", PC_START))
+
+    def test_confirmed_resume_at_next_position_preserves_results_and_records_interruption(self):
+        self.step(position=4)
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        self.step(position=4, time=3)
+        self.step(position=5, time=4)
+        before_stop = len(self.writes)
+        self.auto.tick(self.plc, None, True, 4.1)
+        self.assertEqual(self.writes[before_stop:], [("pc_command_word", PC_STOP)])
+        self.assertTrue(self.cancels[-1].is_set())
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        saved = self.repo.open_batch(101)
+        self.assertEqual(saved.pending, 5)
+
+        self.setup = replace(self.setup, confirmed_interruption=(saved.id, 5))
+        before_resume = self.writes.copy()
+        self.step(tray=102, position=6, time=5)
+        self.step(position=7, time=5.5)
+        self.step(position=6, time=6)
+        self.step(position=6, status=0, time=6.5)
+        self.step(position=6, time=7)
+        self.step(position=6, time=7.9)
+        self.assertEqual(self.writes, before_resume)
+        self.assertEqual(self.repo.open_batch(101), saved)
+
+        self.step(position=6, time=8)
+        self.assertEqual(self.auto.running.position, 6)
+        self.assertEqual(self.writes[len(before_resume):], [("pc_command_word", 0),
+                         ("spectrum_ok_word", 1 << 4), ("pc_command_word", PC_START)])
+        saved = self.repo.open_batch(101)
+        self.assertEqual((saved.pending, saved.interrupted, saved.results), (6, (5,), {4: "OK"}))
+        self.assertEqual([row["position"] for row in self.repo.rows()], [4])
+
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        self.step(position=6, time=11)
+        self.assertEqual(self.writes[-2:], [("spectrum_ok_word", (1 << 4) | (1 << 6)),
+                                          ("pc_command_word", PC_DONE)])
+        self.step(position=6, status=PLC_COMPLETE, time=12)
+        summary = self.auto.saved_path.read_text(encoding="utf-8-sig")
+        self.assertIn('跑合跳过位置,"1,2,3,7,8,9,10",中断未测数量,1,中断未测位置,5', summary)
+
+    def test_confirmed_resume_cannot_apply_to_new_tray_binding(self):
+        self.step(position=5)
+        batch = self.repo.open_batch(101)
+        self.auto.tick(self.plc, None, True, 0.1)
+        self.jobs[-1].set_result(Outcome("OK", 1))
+        self.bind_tray("new", datetime.now().astimezone() + timedelta(minutes=2))
+        self.setup = replace(self.setup, confirmed_interruption=(batch.id, 5))
+        before = self.writes.copy()
+        self.step(position=6, time=2)
+        self.step(position=6, time=3)
+        self.assertEqual(self.writes, before)
+        self.assertEqual(self.repo.open_batch(101), batch)
+        self.assertIn("有新跑合批次", self.auto.note)
 
     def test_reused_tray_waits_for_new_binding_then_tests_plc_position_one(self):
         now = datetime.now().astimezone()

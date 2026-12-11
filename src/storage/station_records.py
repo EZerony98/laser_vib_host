@@ -178,11 +178,14 @@ class StationRecords:
         folder = self.exports / model_dir / now.strftime("%Y-%m-%d")
         path = folder / f"records_tray_{batch.tray}_{batch.id}.csv"
         finished = now.isoformat(timespec="seconds")
+        counts = ("频谱实测数量", len(batch.results), "跑合跳过数量", len(skipped),
+                  "跑合跳过位置", ",".join(map(str, skipped)))
+        if batch.interrupted:
+            counts += ("中断未测数量", len(batch.interrupted), "中断未测位置", ",".join(map(str, batch.interrupted)))
         summary = (
             ("型号", batch.model, "托盘编号", batch.tray, "操作员", batch.operator),
             ("开始时间", batch.started.replace("T", " "), "完成时间", finished.replace("T", " ")),
-            ("频谱实测数量", len(batch.results), "跑合跳过数量", len(skipped),
-             "跑合跳过位置", ",".join(map(str, skipped))),
+            counts,
         )
         rows = self.repo.rows(batch_id=batch.id)
 
