@@ -629,7 +629,7 @@ class LiveWindowTest(unittest.TestCase):
             deadline.start(5000)
             try:
                 with patch.dict(os.environ, {"SPECTRUM_ENGINEERING_PASSWORD": "fixture-password"}), \
-                        patch("src.ui.main_window.QInputDialog.getText", return_value=("wrong", True)) as prompt, \
+                        patch("src.ui.main_window.QInputDialog.getText", return_value=("admin", True)) as prompt, \
                         patch("src.ui.main_window.QMessageBox.warning"), \
                         patch("src.ui.main_window.QMessageBox.information"), \
                         patch("src.ui.main_window.QMessageBox.question",
@@ -652,9 +652,9 @@ class LiveWindowTest(unittest.TestCase):
                         window.manual_active = True
                         window.update_controls()
                         self.assertFalse(window.eng.save_calibration_button.isEnabled())
+                        window.save_experiment_profile(trial)
                         window.manual_active = False
                         window.update_controls()
-                        window.save_experiment_profile(trial)
                     self.assertFalse(window.experiment_path.exists())
                     prompt.assert_not_called()
                     window.save_experiment_profile(trial)
@@ -697,6 +697,13 @@ class LiveWindowTest(unittest.TestCase):
                     self.assertEqual(window.live.measure(Event(), monotonic() + 8.5).output, "NG")
                     window.toggle_engineering(False)
                     self.assertFalse(window.engineering_unlocked)
+                    with patch.dict(os.environ):
+                        os.environ.pop("SPECTRUM_ENGINEERING_PASSWORD", None)
+                        prompt.return_value = ("admin", True)
+                        window.toggle_engineering(True)
+                        panel.unlock.click()
+                        self.assertTrue(window.engineering_unlocked)
+                        self.assertTrue(panel.gain_preset.isEnabled())
                 self.assertEqual(states, [(True, False, False)])
                 self.assertEqual(readings, [(0.0, 0.0, "托盘 33 · 点位 4")])
                 self.assertTrue(stopped.is_set())
